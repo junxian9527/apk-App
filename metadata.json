@@ -1,0 +1,6 @@
+{
+  "name": "星链智盒 Studio",
+  "description": "离线安卓网页封装与一机一码发卡本地管理工作台，支持应用内独立代理节点、隐藏网址防复制、五栏交互原型及加密配置导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
