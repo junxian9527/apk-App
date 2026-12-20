@@ -19,6 +19,14 @@ function escapeXmlString(value: string): string {
     .replace(/'/g, "\\'");
 }
 
+function normalizeKeystorePath(raw: string): string {
+  return raw.trim().replace(/^["']+|["']+$/g, '').replace(/\\/g, '/');
+}
+
+function escapePropertiesValue(raw: string): string {
+  return raw.replace(/\\/g, '\\\\').replace(/\r?\n/g, '');
+}
+
 function sanitizePackageId(raw: string): string {
   const cleaned = raw
     .toLowerCase()
@@ -41,7 +49,8 @@ async function resolveImageToBytes(src: string): Promise<ResolvedAsset | null> {
       const match = src.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
       if (!match) return null;
       const rawExt = match[1].toLowerCase();
-      const ext = rawExt === 'jpeg' ? 'jpg' : rawExt === 'png' ? 'png' : rawExt === 'webp' ? 'webp' : 'jpg';
+      const ext =
+        rawExt === 'jpeg' ? 'jpg' : rawExt === 'png' ? 'png' : rawExt === 'webp' ? 'webp' : 'jpg';
       const binary = atob(match[2]);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) {
@@ -71,13 +80,12 @@ export interface ExportProgressInfo {
 
 /**
  * Packages a COMPLETE, directly openable Android Studio project (.zip) containing:
- * - Root & app Gradle build scripts (Kotlin 2.0 + Compose + WebKit ProxyController)
- * - AES-256-GCM encrypted assets/config.dat (zero plaintext URLs)
- * - Deduplicated local media assets (covers, tutorial intro images, custom QR image)
- * - Complete 5-tab Compose MainActivity (covers -> click-to-activate modal, Profile, Tutorials, Contact & QR)
+ * - Real Xray-core (libv2ray.aar) Method 2 in-app-only proxy engine + XrayConfigBuilder (vless/vmess/trojan/ss)
+ * - Real proxy connectivity probe (NEVER fakes "Connected", measures true ms latency)
+ * - Windows 1-click script to download official libv2ray.aar into app/libs/
+ * - Full WebView image/file upload (onShowFileChooser) + image/file download (https/blob/data -> MediaStore Gallery/Downloads)
  * - Multi-layer SecureWebViewActivity (top-left Back, top-right Close Layer Exit, anti-copy, FLAG_SECURE)
- * - Offline HMAC-SHA256 License Verifier & Method 2 In-App Proxy Manager
- * - Beginner Chinese README guide
+ * - Complete 5-tab Compose MainActivity + Offline HMAC-SHA256 License Verifier + AES-256-GCM config.dat
  */
 export async function buildAndroidStudioProjectZip(
   config: WorkspaceConfig,
@@ -92,7 +100,6 @@ export async function buildAndroidStudioProjectZip(
 
   onProgress?.({ stage: '正在收集封面、教程长图与客服二维码素材...', percent: 15 });
 
-  // Deduplicate image URLs / dataURIs so identical images are only stored once in assets/media/
   const mediaCache = new Map<string, string>();
   let mediaSeq = 0;
 
@@ -129,7 +136,7 @@ export async function buildAndroidStudioProjectZip(
 
   const packedQrAsset = await packImage(config.contact.qrImage);
 
-  onProgress?.({ stage: '正在使用 AES-256-GCM 加密网站清单与隐私数据...', percent: 48 });
+  onProgress?.({ stage: '正在使用 AES-256-GCM 加密网站清单与隐私数据...', percent: 45 });
 
   const apkPayload = {
     appName: appLabel,
@@ -154,7 +161,7 @@ export async function buildAndroidStudioProjectZip(
 
   root.file('app/src/main/assets/config.dat', JSON.stringify(encryptedEnvelope, null, 2));
 
-  onProgress?.({ stage: '正在生成完整 Android Studio 工程源码与 Gradle 脚本...', percent: 72 });
+  onProgress?.({ stage: '正在生成真实代理引擎、上传下载容器与 Gradle 工程...', percent: 72 });
 
   // ======================== 1. GRADLE & WRAPPER ========================
   root.file(
@@ -207,12 +214,114 @@ zipStorePath=wrapper/dists
 `
   );
 
+  // Signing config values (defaults ensure backward compatibility)
+  const signingCfg = config.signing || {
+    autoSignEnabled: true,
+    keystorePath: 'D:/AndroidKey/xinglian-release.jks',
+    storePassword: 'XingLian2026!',
+    keyAlias: 'xinglian_release',
+    keyPassword: 'XingLian2026!',
+  };
+  const normalizedKsPath =
+    normalizeKeystorePath(signingCfg.keystorePath) || 'D:/AndroidKey/xinglian-release.jks';
+  const ksAlias = signingCfg.keyAlias.trim() || 'xinglian_release';
+  const ksStorePwd = signingCfg.storePassword || 'XingLian2026!';
+  const ksKeyPwd = signingCfg.keyPassword || ksStorePwd;
+
+  // .gitignore prevents accidental commit of keystore files or passwords
+  root.file(
+    '.gitignore',
+    `# 本地密钥与本机路径配置（严禁提交到公开代码仓库）
+keystore.properties
+local.properties
+*.jks
+*.keystore
+*.apk
+
+# Gradle & IDE 缓存
+.gradle/
+.idea/
+build/
+app/build/
+`
+  );
+
+  // Separate keystore.properties file (never hardcode passwords inside app/build.gradle.kts!)
+  if (signingCfg.autoSignEnabled) {
+    root.file(
+      'keystore.properties',
+      `# 自动签名配置文件（已被 .gitignore 忽略，不会写入 Git 仓库）
+# 修改后重新 Sync Gradle 即可生效；路径请使用正斜杠 /，例如 D:/AndroidKey/xinglian-release.jks
+storeFile=${escapePropertiesValue(normalizedKsPath)}
+storePassword=${escapePropertiesValue(ksStorePwd)}
+keyAlias=${escapePropertiesValue(ksAlias)}
+keyPassword=${escapePropertiesValue(ksKeyPwd)}
+`
+    );
+  }
+
   root.file(
     'app/build.gradle.kts',
-    `plugins {
+    `import java.io.File
+import java.io.FileInputStream
+import java.util.Properties
+
+plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// =========================================================================
+// 自动读取 keystore.properties 或 local.properties（不把密钥密码硬编码进脚本）
+// 自动处理正反斜杠、误加引号、以及 Windows 隐藏后缀 (.jks.jks) 等常见坑
+// =========================================================================
+val signingProps = Properties().apply {
+    listOf(rootProject.file("local.properties"), rootProject.file("keystore.properties")).forEach { propFile ->
+        if (propFile.exists()) {
+            FileInputStream(propFile).use { load(it) }
+        }
+    }
+}
+
+fun readSignProp(vararg keys: String): String {
+    for (k in keys) {
+        val v = signingProps.getProperty(k)?.trim()
+        if (!v.isNullOrEmpty()) return v
+    }
+    return ""
+}
+
+val rawStorePath = readSignProp("storeFile", "store.file")
+    .trim('"')
+    .trim('\\'')
+    .replace("\\\\", "/")
+val propStorePassword = readSignProp("storePassword", "store.password")
+val propKeyAlias = readSignProp("keyAlias", "key.alias")
+val propKeyPassword = readSignProp("keyPassword", "key.password").ifEmpty { propStorePassword }
+
+val resolvedKeystoreFile: File? = if (rawStorePath.isNotEmpty()) {
+    val primary = if (File(rawStorePath).isAbsolute) File(rawStorePath) else rootProject.file(rawStorePath)
+    when {
+        primary.exists() -> primary
+        File("\${primary.absolutePath}.jks").exists() -> File("\${primary.absolutePath}.jks")
+        else -> primary
+    }
+} else {
+    null
+}
+
+val hasValidReleaseSigning =
+    resolvedKeystoreFile != null &&
+        resolvedKeystoreFile.exists() &&
+        propStorePassword.isNotEmpty() &&
+        propKeyAlias.isNotEmpty() &&
+        propKeyPassword.isNotEmpty()
+
+if (hasValidReleaseSigning) {
+    println(">>> [自动签名已就绪] 密钥文件: \${resolvedKeystoreFile!!.absolutePath} (Alias: \$propKeyAlias)")
+} else {
+    println(">>> [签名提示] 未检测到有效 .jks 密钥文件 (\${resolvedKeystoreFile?.absolutePath ?: "未配置"})。请双击运行「2-双击生成固定签名密钥(只需运行一次).bat」，或在 Android Studio 使用 Generate Signed APK 向导签名。")
 }
 
 android {
@@ -227,6 +336,20 @@ android {
         versionName = "1.0.0"
     }
 
+    signingConfigs {
+        if (hasValidReleaseSigning) {
+            create("release") {
+                // 注意：Kotlin DSL 正确写法是 storeFile = File 对象，不要写 file(path = "...")
+                storeFile = resolvedKeystoreFile
+                storePassword = propStorePassword
+                keyAlias = propKeyAlias
+                keyPassword = propKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -235,6 +358,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // 关键：把 release 签名配置显式绑定到 release 变体，彻底告别 app-release-unsigned.apk！
+            if (hasValidReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -250,10 +377,16 @@ android {
     buildFeatures {
         compose = true
     }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 dependencies {
-    // 自动加载 app/libs/ 下的代理内核包（如 libbox.aar）
+    // 自动加载 app/libs/ 下的 Xray 代理内核 libv2ray.aar
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
 
     implementation("androidx.core:core-ktx:1.15.0")
@@ -272,18 +405,280 @@ dependencies {
   root.file(
     'app/proguard-rules.pro',
     `-keep class ${pkg}.security.** { *; }
--keep class io.nekohasekai.libbox.** { *; }
--dontwarn io.nekohasekai.libbox.**
+-keep class ${pkg}.proxy.** { *; }
+-keep class ${pkg}.ui.** { *; }
+-keep class libv2ray.** { *; }
+-keep class go.** { *; }
+-dontwarn libv2ray.**
+-dontwarn go.**
+`
+  );
+
+  // Clean Windows 1-click launchers -> UTF-8 BOM PowerShell scripts (avoids all cmd.exe caret/quote/special-char escaping bugs!)
+  const UTF8_BOM = '\uFEFF';
+
+  root.file(
+    '1-双击自动下载代理内核(libv2ray.aar).bat',
+    `@echo off\r\nchcp 65001 >nul\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\download-kernel.ps1"\r\necho.\r\npause\r\n`
+  );
+
+  root.file(
+    'scripts/download-kernel.ps1',
+    `${UTF8_BOM}$ProgressPreference = 'SilentlyContinue'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $projectRoot
+
+Write-Host '================================================================'
+Write-Host '  [第1步] 自动下载官方 Xray 安卓代理内核 (libv2ray.aar)'
+Write-Host '  来源: github.com/2dust/AndroidLibXrayLite'
+Write-Host '================================================================'
+Write-Host ''
+Write-Host '[提示] 请确保当前电脑已开启代理/梯子，能正常访问 GitHub。'
+Write-Host '正在查询最新版 libv2ray.aar 下载地址...'
+Write-Host ''
+
+$libsDir = Join-Path $projectRoot 'app\\libs'
+if (-not (Test-Path $libsDir)) { New-Item -ItemType Directory -Path $libsDir -Force | Out-Null }
+
+try {
+    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/2dust/AndroidLibXrayLite/releases/latest' -Headers @{ 'User-Agent' = 'VaultStudio' }
+    $asset = $rel.assets | Where-Object { $_.name -like '*libv2ray.aar*' } | Select-Object -First 1
+    if (-not $asset) { throw '未在最新 Release 中找到 libv2ray.aar' }
+    Write-Host ('找到版本: ' + $rel.tag_name + ' -> ' + $asset.name)
+    Write-Host '正在下载（约 25MB，请稍等）...'
+    $outFile = Join-Path $libsDir 'libv2ray.aar'
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $outFile
+    Write-Host ''
+    Write-Host '[成功] 已下载到 app\\libs\\libv2ray.aar ！' -ForegroundColor Green
+    Write-Host '下一步：首次使用请双击「2-双击生成固定签名密钥(只需运行一次).bat」，已有密钥可直接双击第3步出包！' -ForegroundColor Cyan
+} catch {
+    Write-Host ('[下载失败] ' + $_.Exception.Message) -ForegroundColor Red
+    Write-Host '请手动用浏览器打开 https://github.com/2dust/AndroidLibXrayLite/releases 下载 libv2ray.aar 并放到 app\\libs\\ 文件夹内。' -ForegroundColor Yellow
+}
 `
   );
 
   root.file(
-    'app/libs/说明-内置代理内核放置目录.txt',
-    `【关于方式二：应用内独立代理内核 (libbox.aar)】
-1. 本工程默认已集成了 AndroidX WebKit ProxyController，解压后可直接打包生成 APK，不会报错。
-2. 如需让客户在 App 内直接粘贴 vless:// / vmess:// / trojan:// / ss:// / hysteria2:// 节点并由 App 内核直接建立加密隧道：
-   - 请前往 GitHub 搜索开源项目 SagerNet/sing-box，在 Releases 页面下载对应的 Android libbox.aar 文件。
-   - 将 libbox.aar 直接复制到当前 app/libs/ 文件夹里，再点 Build 打包即可自动启用！
+    '2-双击生成固定签名密钥(只需运行一次).bat',
+    `@echo off\r\nchcp 65001 >nul\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\create-keystore.ps1"\r\necho.\r\npause\r\n`
+  );
+
+  root.file(
+    'scripts/create-keystore.ps1',
+    `${UTF8_BOM}$projectRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $projectRoot
+
+Write-Host '================================================================'
+Write-Host '  [第2步] 一键生成固定 APK 签名密钥 (.jks) —— 只需运行一次！'
+Write-Host '================================================================'
+Write-Host ''
+
+$propsPath = Join-Path $projectRoot 'keystore.properties'
+$storeFile = '${normalizedKsPath.replace(/'/g, "''")}'
+$storePass = '${ksStorePwd.replace(/'/g, "''")}'
+$keyAlias  = '${ksAlias.replace(/'/g, "''")}'
+$keyPass   = '${ksKeyPwd.replace(/'/g, "''")}'
+
+if (Test-Path $propsPath) {
+    Get-Content $propsPath -Encoding UTF8 | ForEach-Object {
+        if ($_ -match '^\\s*storeFile\\s*=(.+)$') { $storeFile = $matches[1].Trim() }
+        if ($_ -match '^\\s*storePassword\\s*=(.+)$') { $storePass = $matches[1].Trim() }
+        if ($_ -match '^\\s*keyAlias\\s*=(.+)$') { $keyAlias = $matches[1].Trim() }
+        if ($_ -match '^\\s*keyPassword\\s*=(.+)$') { $keyPass = $matches[1].Trim() }
+    }
+}
+
+$storeFile = $storeFile.Trim('"').Trim("'")
+$storeFileWin = $storeFile -replace '/', '\\'
+if (-not [System.IO.Path]::IsPathRooted($storeFileWin)) {
+    $storeFileWin = Join-Path $projectRoot $storeFileWin
+}
+
+Write-Host ('目标密钥路径: ' + $storeFileWin)
+if (Test-Path $storeFileWin) {
+    Write-Host ''
+    Write-Host '[跳过] 你的固定签名密钥文件已经存在！无需重复生成，可直接运行第3步一键打包正式 APK。' -ForegroundColor Green
+    Write-Host '（保留同一个 .jks 可保证以后更新版本时，客户手机可以直接覆盖安装，不丢数据）' -ForegroundColor Cyan
+    exit 0
+}
+
+$parentDir = Split-Path -Parent $storeFileWin
+if ($parentDir -and -not (Test-Path $parentDir)) {
+    New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+}
+
+$candidates = @(
+    'C:\\Program Files\\Android\\Android Studio\\jbr\\bin\\keytool.exe',
+    'C:\\Program Files\\Android\\Android Studio\\jre\\bin\\keytool.exe'
+)
+if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+    $candidates += (Join-Path $env:JAVA_HOME 'bin\\keytool.exe')
+}
+$candidates += 'keytool.exe'
+
+$keytool = $null
+foreach ($c in $candidates) {
+    if (-not [string]::IsNullOrWhiteSpace($c)) {
+        if ((Test-Path $c) -or (Get-Command $c -ErrorAction SilentlyContinue)) {
+            $keytool = $c
+            break
+        }
+    }
+}
+
+if (-not $keytool) {
+    Write-Host '[错误] 未找到 keytool.exe，请确认已安装 Android Studio。' -ForegroundColor Red
+    exit 1
+}
+
+Write-Host ('使用工具: ' + $keytool)
+& $keytool -genkeypair -v -keystore $storeFileWin -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 10950 -alias $keyAlias -storepass $storePass -keypass $keyPass -dname 'CN=VaultApp, OU=Studio, O=Vault, L=City, ST=State, C=CN'
+
+if (Test-Path $storeFileWin) {
+    Write-Host ''
+    Write-Host ('[成功] 签名密钥已生成并永久保存在: ' + $storeFileWin) -ForegroundColor Green
+    Write-Host '以后每次重新导出工程包，只要不删这个文件，全部自动签名，不用再折腾向导！' -ForegroundColor Cyan
+} else {
+    Write-Host '[失败] 密钥生成未成功，请检查磁盘目录权限后重试。' -ForegroundColor Red
+}
+`
+  );
+
+  root.file(
+    '3-双击一键打包正式签名APK.bat',
+    `@echo off\r\nchcp 65001 >nul\r\npowershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\build-release-apk.ps1"\r\necho.\r\npause\r\n`
+  );
+
+  root.file(
+    'scripts/build-release-apk.ps1',
+    `${UTF8_BOM}$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $projectRoot
+
+Write-Host '================================================================'
+Write-Host '  [第3步] 一键自动签名打包成品 APK (app-release.apk)'
+Write-Host '  无需手动切变体、无需手动填签名向导、绝不输出 unsigned 包！'
+Write-Host '================================================================'
+Write-Host ''
+
+if (-not (Test-Path (Join-Path $projectRoot 'app\\libs\\libv2ray.aar'))) {
+    Write-Host '[提醒] 未检测到 app\\libs\\libv2ray.aar（代理内核）！' -ForegroundColor Yellow
+    Write-Host '如果你需要软件内代理节点能真实联网，请先关闭本窗口，双击运行「1-双击自动下载代理内核(libv2ray.aar).bat」。' -ForegroundColor Yellow
+    Write-Host ''
+}
+
+$propsPath = Join-Path $projectRoot 'keystore.properties'
+if (-not (Test-Path $propsPath)) {
+    Write-Host '[拦截] 未找到 keystore.properties，请先开启自动签名或运行第2步生成密钥！' -ForegroundColor Red
+    exit 1
+}
+
+$storeFile = ''
+Get-Content $propsPath -Encoding UTF8 | ForEach-Object {
+    if ($_ -match '^\\s*storeFile\\s*=(.+)$') { $storeFile = $matches[1].Trim() }
+}
+$storeFile = $storeFile.Trim('"').Trim("'")
+$storeFileWin = $storeFile -replace '/', '\\'
+if (-not [System.IO.Path]::IsPathRooted($storeFileWin)) {
+    $storeFileWin = Join-Path $projectRoot $storeFileWin
+}
+
+if (-not (Test-Path $storeFileWin) -and -not (Test-Path ($storeFileWin + '.jks'))) {
+    Write-Host ('[拦截] 找不到签名密钥文件: ' + $storeFileWin) -ForegroundColor Red
+    Write-Host '请先双击运行「2-双击生成固定签名密钥(只需运行一次).bat」自动生成，或检查路径是否有 Windows 隐藏后缀！' -ForegroundColor Yellow
+    exit 1
+}
+Write-Host ('[1/4] 签名密钥校验通过: ' + $storeFileWin) -ForegroundColor Green
+
+$jbrCandidates = @(
+    $env:JAVA_HOME,
+    'C:\\Program Files\\Android\\Android Studio\\jbr',
+    'C:\\Program Files\\Android\\Android Studio\\jre'
+)
+$javaHome = $jbrCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\\java.exe')) } | Select-Object -First 1
+if (-not $javaHome) {
+    Write-Host '[错误] 未找到 Android Studio 内置 JDK，请确认 Android Studio 安装路径。' -ForegroundColor Red
+    exit 1
+}
+$env:JAVA_HOME = $javaHome
+Write-Host ('[2/4] 已定位 JDK: ' + $javaHome)
+
+$localPropsPath = Join-Path $projectRoot 'local.properties'
+if (-not (Test-Path $localPropsPath)) {
+    $sdkCandidates = @(
+        $env:ANDROID_HOME,
+        $env:ANDROID_SDK_ROOT,
+        (Join-Path $env:LOCALAPPDATA 'Android\\Sdk')
+    )
+    $sdkDir = $sdkCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if ($sdkDir) {
+        $escapedSdk = $sdkDir.Replace('\\', '\\\\').Replace(':', '\\:')
+        Set-Content -Path $localPropsPath -Value ('sdk.dir=' + $escapedSdk) -Encoding ASCII
+        Write-Host ('[3/4] 已自动写入 Android SDK 路径: ' + $sdkDir)
+    } else {
+        Write-Host '[提示] 未自动找到 Android SDK，请先用 Android Studio 打开本文件夹一次（会自动生成 local.properties）。' -ForegroundColor Yellow
+        exit 1
+    }
+} else {
+    Write-Host '[3/4] 已存在 local.properties'
+}
+
+$gradleCmd = $null
+if (Test-Path (Join-Path $projectRoot 'gradlew.bat')) {
+    $gradleCmd = Join-Path $projectRoot 'gradlew.bat'
+} else {
+    $distsDir = Join-Path $env:USERPROFILE '.gradle\\wrapper\\dists'
+    if (Test-Path $distsDir) {
+        $found = Get-ChildItem -Path $distsDir -Filter 'gradle.bat' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like '*gradle-8.*' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($found) { $gradleCmd = $found.FullName }
+    }
+    if (-not $gradleCmd -and (Get-Command 'gradle' -ErrorAction SilentlyContinue)) {
+        $gradleCmd = 'gradle'
+    }
+}
+
+if (-not $gradleCmd) {
+    Write-Host ''
+    Write-Host '[提示] 电脑上还没缓存 Gradle 8.x 命令行工具。' -ForegroundColor Yellow
+    Write-Host '只需用 Android Studio 打开一次本文件夹并等右下角同步完成，之后：' -ForegroundColor Cyan
+    Write-Host '  方法A：直接双击本脚本全自动一键出包！' -ForegroundColor Cyan
+    Write-Host '  方法B：在 Android Studio 左下角 Build Variants 切成 release，然后点 Build -> Build APK(s) 直接出已签名包！' -ForegroundColor Cyan
+    exit 0
+}
+
+Write-Host '[4/4] 开始清理并打包正式签名包 (clean assembleRelease)...'
+Write-Host ('使用构建器: ' + $gradleCmd)
+& $gradleCmd clean assembleRelease
+if ($LASTEXITCODE -ne 0) {
+    Write-Host '[构建失败] 请查看上方红色报错信息，或用 Android Studio 打开排查。' -ForegroundColor Red
+    exit 1
+}
+
+$signedApk = Join-Path $projectRoot 'app\\build\\outputs\\apk\\release\\app-release.apk'
+if (Test-Path $signedApk) {
+    $outCopy = Join-Path $projectRoot '成品-已签名-app-release.apk'
+    Copy-Item -Path $signedApk -Destination $outCopy -Force
+    Write-Host ''
+    Write-Host '================================================================' -ForegroundColor Green
+    Write-Host ('  [打包成功!] 正式已签名安装包已输出: ' + $outCopy) -ForegroundColor Green
+    Write-Host '  可直接发给安卓手机安装（绝非 unsigned 未签名包）！' -ForegroundColor Green
+    Write-Host '================================================================' -ForegroundColor Green
+    Start-Process explorer.exe ('/select,"' + $outCopy + '"')
+} else {
+    Write-Host '[异常] 未生成 app-release.apk，请检查是否输出了 unsigned 包或密钥密码是否正确。' -ForegroundColor Red
+}
+`
+  );
+
+  root.file(
+    'app/libs/说明-请确保libv2ray.aar在此目录.txt',
+    `【重要：如何让 vless / vmess / trojan / ss 节点在 App 内真正联网】
+1. 方式一（最简单）：回到上一级目录，双击运行「1-双击自动下载代理内核(libv2ray.aar).bat」，它会自动把官方 libv2ray.aar 下载到当前目录。
+2. 方式二（手动下载）：用浏览器打开 https://github.com/2dust/AndroidLibXrayLite/releases ，下载最新版的 libv2ray.aar，直接粘贴到当前 app/libs/ 文件夹里。
+3. 放好 libv2ray.aar 后，双击运行「3-双击一键打包正式签名APK.bat」（或在 Android Studio 打包）即可！
 `
   );
 
@@ -295,6 +690,9 @@ dependencies {
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <application
         android:allowBackup="false"
@@ -573,7 +971,7 @@ object OfflineLicenseVerifier {
     data class VerificationResult(
         val valid: Boolean,
         val unlockedMask: Int = 0,
-        val expiryTimestampMs: Long = 0L, // 0 = permanent
+        val expiryTimestampMs: Long = 0L,
         val message: String = ""
     )
 
@@ -720,41 +1118,517 @@ object OfflineLicenseVerifier {
 `
   );
 
-  // 3.3 InAppProxyManager.kt
+  // 3.3 XrayConfigBuilder.kt — Real strict URI parser & Xray-core JSON config builder!
+  root.file(
+    `${baseJava}/proxy/XrayConfigBuilder.kt`,
+    `package ${pkg}.proxy
+
+import android.net.Uri
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
+
+/**
+ * 真实节点协议解析与 Xray-core JSON 配置生成器
+ * 严格校验节点地址、端口、UUID/密码；非法/假节点直接抛出清晰错误，拒绝入库和假连接！
+ * 支持：VLESS (TCP/WS/gRPC + TLS/Reality)、VMess (v2rayN Base64)、Trojan、Shadowsocks (SS)
+ */
+object XrayConfigBuilder {
+
+    const val LOCAL_HTTP_PORT = 10809
+
+    data class ParsedNodeMeta(
+        val name: String,
+        val protocol: String,
+        val server: String,
+        val port: Int,
+        val rawUri: String
+    )
+
+    fun validateAndParseMeta(rawLine: String): ParsedNodeMeta {
+        val line = rawLine.trim()
+        return when {
+            line.startsWith("vless://", true) -> parseStandardUri(line, "VLESS")
+            line.startsWith("trojan://", true) -> parseStandardUri(line, "Trojan")
+            line.startsWith("vmess://", true) -> parseVmessMeta(line)
+            line.startsWith("ss://", true) -> parseShadowsocksMeta(line)
+            line.startsWith("http://", true) || line.startsWith("https://", true) -> parseDirectProxyMeta(line, "HTTP")
+            line.startsWith("socks5://", true) -> parseDirectProxyMeta(line, "SOCKS5")
+            else -> throw IllegalArgumentException("不支持的节点协议前缀，请粘贴 vless/vmess/trojan/ss/http/socks5 链接")
+        }
+    }
+
+    private fun parseStandardUri(line: String, protocol: String): ParsedNodeMeta {
+        val uri = URI(line)
+        val user = uri.userInfo?.trim().orEmpty()
+        val host = uri.host?.trim().orEmpty()
+        val port = uri.port
+        if (user.isEmpty() || host.isEmpty() || port !in 1..65535) {
+            throw IllegalArgumentException("$protocol 节点格式错误：缺少服务器地址、端口或鉴权密钥")
+        }
+        val name = line.substringAfter("#", "").let {
+            if (it.isNotBlank()) Uri.decode(it) else "$protocol · $host:$port"
+        }
+        return ParsedNodeMeta(name.take(30), protocol, host, port, line)
+    }
+
+    private fun parseVmessMeta(line: String): ParsedNodeMeta {
+        val b64 = line.removePrefix("vmess://").removePrefix("VMESS://").trim()
+        val jsonStr = decodeBase64Flexible(b64)
+        val obj = JSONObject(jsonStr)
+        val host = obj.optString("add").trim()
+        val port = obj.optString("port").toIntOrNull() ?: obj.optInt("port", -1)
+        val uuid = obj.optString("id").trim()
+        if (host.isEmpty() || port !in 1..65535 || uuid.isEmpty()) {
+            throw IllegalArgumentException("VMess 节点缺少 add / port / id 字段")
+        }
+        val name = obj.optString("ps").ifBlank { "VMess · $host:$port" }
+        return ParsedNodeMeta(name.take(30), "VMess", host, port, line)
+    }
+
+    private fun parseShadowsocksMeta(line: String): ParsedNodeMeta {
+        val body = line.substringAfter("://").substringBefore("#")
+        val name = line.substringAfter("#", "").let {
+            if (it.isNotBlank()) Uri.decode(it) else "Shadowsocks 节点"
+        }
+        val decodedFull = if (!body.contains("@")) {
+            decodeBase64Flexible(body)
+        } else {
+            val userPart = body.substringBefore("@")
+            val hostPart = body.substringAfter("@")
+            val decodedUser = if (userPart.contains(":")) userPart else decodeBase64Flexible(userPart)
+            "$decodedUser@$hostPart"
+        }
+        val methodPass = decodedFull.substringBefore("@")
+        val hostPort = decodedFull.substringAfter("@", "").substringBefore("?").substringBefore("/")
+        val host = hostPort.substringBeforeLast(":")
+        val port = hostPort.substringAfterLast(":", "").toIntOrNull() ?: -1
+        if (!methodPass.contains(":") || host.isBlank() || port !in 1..65535) {
+            throw IllegalArgumentException("Shadowsocks 节点格式无效")
+        }
+        return ParsedNodeMeta(name.take(30), "Shadowsocks", host, port, line)
+    }
+
+    private fun parseDirectProxyMeta(line: String, protocol: String): ParsedNodeMeta {
+        val uri = URI(line)
+        val host = uri.host?.trim().orEmpty()
+        val port = if (uri.port > 0) uri.port else if (line.startsWith("https://", true)) 443 else 80
+        if (host.isEmpty() || port !in 1..65535) {
+            throw IllegalArgumentException("$protocol 代理缺少有效主机地址或端口")
+        }
+        val name = line.substringAfter("#", "").let {
+            if (it.isNotBlank()) Uri.decode(it) else "$protocol · $host:$port"
+        }
+        return ParsedNodeMeta(name.take(30), protocol, host, port, line)
+    }
+
+    /**
+     * Builds a complete Xray-core JSON config listening on 127.0.0.1:10809 (HTTP inbound)
+     * and forwarding all WebView traffic out through the parsed node.
+     */
+    fun buildXrayJson(rawUri: String): String {
+        val line = rawUri.trim()
+        val outbound = when {
+            line.startsWith("vless://", true) -> buildVlessOutbound(line)
+            line.startsWith("vmess://", true) -> buildVmessOutbound(line)
+            line.startsWith("trojan://", true) -> buildTrojanOutbound(line)
+            line.startsWith("ss://", true) -> buildShadowsocksOutbound(line)
+            else -> throw IllegalArgumentException("该协议无需 Xray 内核转换")
+        }
+
+        val root = JSONObject().apply {
+            put("log", JSONObject().put("loglevel", "warning"))
+            put(
+                "inbounds",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("tag", "http-in")
+                        put("listen", "127.0.0.1")
+                        put("port", LOCAL_HTTP_PORT)
+                        put("protocol", "http")
+                        put("settings", JSONObject().put("allowTransparent", false))
+                    }
+                )
+            )
+            put(
+                "outbounds",
+                JSONArray()
+                    .put(outbound)
+                    .put(JSONObject().put("protocol", "freedom").put("tag", "direct"))
+            )
+        }
+        return root.toString()
+    }
+
+    private fun parseQueryParams(uri: URI): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        val raw = uri.rawQuery ?: return map
+        raw.split("&").forEach { pair ->
+            if (pair.isBlank()) return@forEach
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                map[Uri.decode(pair.substring(0, idx)).lowercase()] = Uri.decode(pair.substring(idx + 1))
+            }
+        }
+        return map
+    }
+
+    private fun buildStreamSettings(
+        network: String,
+        security: String,
+        sni: String,
+        host: String,
+        path: String,
+        fp: String,
+        pbk: String,
+        sid: String,
+        serviceName: String,
+        alpn: String
+    ): JSONObject {
+        val stream = JSONObject().apply {
+            put("network", network.ifBlank { "tcp" })
+            put("security", security.ifBlank { "none" })
+        }
+
+        if (security.equals("tls", true)) {
+            stream.put(
+                "tlsSettings",
+                JSONObject().apply {
+                    if (sni.isNotBlank()) put("serverName", sni)
+                    put("allowInsecure", false)
+                    if (fp.isNotBlank()) put("fingerprint", fp)
+                    if (alpn.isNotBlank()) {
+                        val arr = JSONArray()
+                        alpn.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { arr.put(it) }
+                        if (arr.length() > 0) put("alpn", arr)
+                    }
+                }
+            )
+        } else if (security.equals("reality", true)) {
+            stream.put(
+                "realitySettings",
+                JSONObject().apply {
+                    put("serverName", sni)
+                    put("fingerprint", fp.ifBlank { "chrome" })
+                    put("publicKey", pbk)
+                    put("shortId", sid)
+                    put("spiderX", "/")
+                }
+            )
+        }
+
+        when (network.lowercase()) {
+            "ws" -> {
+                stream.put(
+                    "wsSettings",
+                    JSONObject().apply {
+                        put("path", path.ifBlank { "/" })
+                        if (host.isNotBlank()) {
+                            put("headers", JSONObject().put("Host", host))
+                        }
+                    }
+                )
+            }
+            "grpc" -> {
+                stream.put(
+                    "grpcSettings",
+                    JSONObject().apply {
+                        put("serviceName", serviceName.ifBlank { path })
+                    }
+                )
+            }
+        }
+        return stream
+    }
+
+    private fun buildVlessOutbound(line: String): JSONObject {
+        val uri = URI(line)
+        val uuid = uri.userInfo ?: throw IllegalArgumentException("VLESS 缺少 UUID")
+        val host = uri.host ?: throw IllegalArgumentException("VLESS 缺少服务器地址")
+        val port = uri.port
+        val q = parseQueryParams(uri)
+
+        val security = q["security"] ?: "none"
+        val network = q["type"] ?: "tcp"
+        val sni = q["sni"] ?: q["peer"] ?: host
+        val wsHost = q["host"] ?: sni
+        val path = q["path"] ?: "/"
+        val fp = q["fp"] ?: "chrome"
+        val pbk = q["pbk"] ?: ""
+        val sid = q["sid"] ?: ""
+        val flow = q["flow"] ?: ""
+        val serviceName = q["servicename"] ?: ""
+        val alpn = q["alpn"] ?: ""
+
+        val userObj = JSONObject().apply {
+            put("id", uuid)
+            put("encryption", q["encryption"] ?: "none")
+            if (flow.isNotBlank()) put("flow", flow)
+        }
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "vless")
+            put(
+                "settings",
+                JSONObject().put(
+                    "vnext",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", host)
+                            put("port", port)
+                            put("users", JSONArray().put(userObj))
+                        }
+                    )
+                )
+            )
+            put(
+                "streamSettings",
+                buildStreamSettings(network, security, sni, wsHost, path, fp, pbk, sid, serviceName, alpn)
+            )
+        }
+    }
+
+    private fun buildVmessOutbound(line: String): JSONObject {
+        val b64 = line.removePrefix("vmess://").removePrefix("VMESS://").trim()
+        val obj = JSONObject(decodeBase64Flexible(b64))
+        val host = obj.getString("add").trim()
+        val port = obj.optString("port").toIntOrNull() ?: obj.getInt("port")
+        val uuid = obj.getString("id").trim()
+        val aid = obj.optString("aid").toIntOrNull() ?: obj.optInt("aid", 0)
+        val scy = obj.optString("scy", "auto").ifBlank { "auto" }
+        val network = obj.optString("net", "tcp").ifBlank { "tcp" }
+        val tls = obj.optString("tls", "")
+        val sni = obj.optString("sni").ifBlank { obj.optString("host").ifBlank { host } }
+        val wsHost = obj.optString("host").ifBlank { sni }
+        val path = obj.optString("path", "/")
+        val fp = obj.optString("fp", "chrome")
+        val alpn = obj.optString("alpn", "")
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "vmess")
+            put(
+                "settings",
+                JSONObject().put(
+                    "vnext",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", host)
+                            put("port", port)
+                            put(
+                                "users",
+                                JSONArray().put(
+                                    JSONObject().apply {
+                                        put("id", uuid)
+                                        put("alterId", aid)
+                                        put("security", scy)
+                                    }
+                                )
+                            )
+                        }
+                    )
+                )
+            )
+            put(
+                "streamSettings",
+                buildStreamSettings(
+                    network = network,
+                    security = if (tls.equals("tls", true)) "tls" else "none",
+                    sni = sni,
+                    host = wsHost,
+                    path = path,
+                    fp = fp,
+                    pbk = "",
+                    sid = "",
+                    serviceName = path,
+                    alpn = alpn
+                )
+            )
+        }
+    }
+
+    private fun buildTrojanOutbound(line: String): JSONObject {
+        val uri = URI(line)
+        val password = Uri.decode(uri.userInfo ?: throw IllegalArgumentException("Trojan 缺少密码"))
+        val host = uri.host ?: throw IllegalArgumentException("Trojan 缺少服务器地址")
+        val port = uri.port
+        val q = parseQueryParams(uri)
+
+        val security = q["security"] ?: "tls"
+        val network = q["type"] ?: "tcp"
+        val sni = q["sni"] ?: q["peer"] ?: host
+        val wsHost = q["host"] ?: sni
+        val path = q["path"] ?: "/"
+        val fp = q["fp"] ?: "chrome"
+        val pbk = q["pbk"] ?: ""
+        val sid = q["sid"] ?: ""
+        val serviceName = q["servicename"] ?: ""
+        val alpn = q["alpn"] ?: ""
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "trojan")
+            put(
+                "settings",
+                JSONObject().put(
+                    "servers",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", host)
+                            put("port", port)
+                            put("password", password)
+                        }
+                    )
+                )
+            )
+            put(
+                "streamSettings",
+                buildStreamSettings(network, security, sni, wsHost, path, fp, pbk, sid, serviceName, alpn)
+            )
+        }
+    }
+
+    private fun buildShadowsocksOutbound(line: String): JSONObject {
+        val body = line.substringAfter("://").substringBefore("#")
+        val decodedFull = if (!body.contains("@")) {
+            decodeBase64Flexible(body)
+        } else {
+            val userPart = body.substringBefore("@")
+            val hostPart = body.substringAfter("@")
+            val decodedUser = if (userPart.contains(":")) userPart else decodeBase64Flexible(userPart)
+            "$decodedUser@$hostPart"
+        }
+        val methodPass = decodedFull.substringBefore("@")
+        val method = methodPass.substringBefore(":")
+        val password = methodPass.substringAfter(":")
+        val hostPort = decodedFull.substringAfter("@").substringBefore("?").substringBefore("/")
+        val host = hostPort.substringBeforeLast(":")
+        val port = hostPort.substringAfterLast(":").toInt()
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "shadowsocks")
+            put(
+                "settings",
+                JSONObject().put(
+                    "servers",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", host)
+                            put("port", port)
+                            put("method", method)
+                            put("password", password)
+                        }
+                    )
+                )
+            )
+        }
+    }
+
+    fun decodeBase64Flexible(input: String): String {
+        val cleaned = input.trim().replace('-', '+').replace('_', '/')
+        val padded = when (cleaned.length % 4) {
+            2 -> "$cleaned=="
+            3 -> "$cleaned="
+            else -> cleaned
+        }
+        return String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
+    }
+}
+`
+  );
+
+  // 3.4 InAppProxyManager.kt — REAL libv2ray.aar driver + REAL connectivity probe (NEVER fakes connection!)
   root.file(
     `${baseJava}/proxy/InAppProxyManager.kt`,
     `package ${pkg}.proxy
 
 import android.content.Context
-import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.lang.reflect.Proxy as JavaReflectProxy
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
+import java.net.URL
 import java.util.concurrent.Executors
 
 data class ImportedProxyNode(
     val id: String,
     val name: String,
     val protocol: String,
+    val server: String,
+    val port: Int,
     val rawUri: String
 )
 
+data class ProxyConnectResult(
+    val success: Boolean,
+    val latencyMs: Int = -1,
+    val message: String
+)
+
+data class ProxyImportResult(
+    val added: List<ImportedProxyNode>,
+    val rejectedCount: Int,
+    val message: String
+)
+
 /**
- * 方式二：仅应用内代理管理器（不申请系统 VpnService，仅对本 App 内 WebView 生效）
- * - 支持导入 vless:// / vmess:// / trojan:// / ss:// / hysteria2:// / http:// / socks5:// 节点
- * - 若在 app/libs/ 中放入 libbox.aar (sing-box)，将自动在 127.0.0.1:10809 启动本地代理并绑定 WebView
- * - 若直接导入 http://host:port 节点，则直接通过 ProxyController 仅代理本应用内网页
+ * 方式二：真实应用内独立代理引擎（绝不假连接！）
+ * - 支持加载 app/libs/libv2ray.aar (AndroidLibXrayLite / Xray-core)，监听本地 127.0.0.1:10809
+ * - 也支持直接导入标准 http:// 或 socks5:// 代理地址
+ * - 点击连接时必须经过真实境外 204 握手测试，测通才返回「已连接 + 真实延迟」，无效节点或未放内核直接报错！
  */
 object InAppProxyManager {
 
     private const val PREF_NAME = "vault_proxy_nodes_store"
-    private val executor = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     var isConnected: Boolean = false
         private set
+
+    @Volatile
+    var lastLatencyMs: Int = -1
+        private set
+
+    @Volatile
+    private var activeProxyHost: String = "127.0.0.1"
+
+    @Volatile
+    private var activeProxyPort: Int = XrayConfigBuilder.LOCAL_HTTP_PORT
+
+    @Volatile
+    private var activeProxyScheme: String = "http"
+
+    @Volatile
+    private var xrayController: Any? = null
+
+    fun hasXrayKernel(): Boolean {
+        return try {
+            Class.forName("libv2ray.Libv2ray")
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun getActiveJavaProxy(): Proxy {
+        if (!isConnected) return Proxy.NO_PROXY
+        val type = if (activeProxyScheme.equals("socks5", true)) Proxy.Type.SOCKS else Proxy.Type.HTTP
+        return Proxy(type, InetSocketAddress(activeProxyHost, activeProxyPort))
+    }
 
     fun loadNodes(context: Context): List<ImportedProxyNode> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -768,6 +1642,8 @@ object InAppProxyManager {
                     id = o.getString("id"),
                     name = o.getString("name"),
                     protocol = o.getString("protocol"),
+                    server = o.optString("server", ""),
+                    port = o.optInt("port", 443),
                     rawUri = o.getString("rawUri")
                 )
             )
@@ -785,43 +1661,91 @@ object InAppProxyManager {
             .edit().putString("active_node_id", nodeId).apply()
     }
 
-    fun importNodes(context: Context, rawText: String): List<ImportedProxyNode> {
-        val existing = loadNodes(context).toMutableList()
-        val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val added = ArrayList<ImportedProxyNode>()
+    /**
+     * Strictly parses node URIs (and fetches subscription URLs asynchronously if https:// subscription link is given).
+     * Garbage strings are rejected cleanly instead of added as fake nodes!
+     */
+    fun importNodesAsync(
+        context: Context,
+        rawText: String,
+        onDone: (ProxyImportResult) -> Unit
+    ) {
+        worker.execute {
+            val trimmed = rawText.trim()
+            val candidateLines = ArrayList<String>()
 
-        lines.forEachIndexed { idx, line ->
-            val protocol = when {
-                line.startsWith("vless://", true) -> "VLESS"
-                line.startsWith("vmess://", true) -> "VMess"
-                line.startsWith("trojan://", true) -> "Trojan"
-                line.startsWith("ss://", true) -> "Shadowsocks"
-                line.startsWith("hysteria2://", true) || line.startsWith("hy2://", true) -> "Hysteria2"
-                line.startsWith("http://", true) || line.startsWith("https://", true) -> "HTTP"
-                line.startsWith("socks5://", true) -> "SOCKS5"
-                else -> null
-            } ?: return@forEachIndexed
-
-            val fragmentName = line.substringAfter("#", "").let {
-                if (it.isNotBlank()) Uri.decode(it) else "$protocol 节点 \${existing.size + idx + 1}"
+            if (
+                (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) &&
+                !trimmed.contains("\n") &&
+                (trimmed.contains("sub", true) || trimmed.contains("token", true) || trimmed.contains("link", true))
+            ) {
+                try {
+                    val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                        setRequestProperty("User-Agent", "v2rayNG/1.9.0")
+                    }
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+                    conn.disconnect()
+                    val decoded = try {
+                        XrayConfigBuilder.decodeBase64Flexible(body)
+                    } catch (_: Exception) {
+                        body
+                    }
+                    decoded.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach {
+                        candidateLines.add(it)
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        onDone(ProxyImportResult(emptyList(), 1, "订阅拉取失败：\${e.message ?: "请检查网络或改用单条节点链接"}"))
+                    }
+                    return@execute
+                }
+            } else {
+                trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach {
+                    candidateLines.add(it)
+                }
             }
 
-            added.add(
-                ImportedProxyNode(
-                    id = "node_\${System.currentTimeMillis()}_$idx",
-                    name = fragmentName.take(28),
-                    protocol = protocol,
-                    rawUri = line
-                )
-            )
-        }
+            val existing = loadNodes(context).toMutableList()
+            val added = ArrayList<ImportedProxyNode>()
+            var rejected = 0
+            var lastErr = ""
 
-        if (added.isNotEmpty()) {
-            val merged = added + existing
-            saveNodes(context, merged)
-            setActiveNodeId(context, added.first().id)
+            candidateLines.forEachIndexed { idx, line ->
+                try {
+                    val meta = XrayConfigBuilder.validateAndParseMeta(line)
+                    added.add(
+                        ImportedProxyNode(
+                            id = "node_\${System.currentTimeMillis()}_$idx",
+                            name = meta.name,
+                            protocol = meta.protocol,
+                            server = meta.server,
+                            port = meta.port,
+                            rawUri = meta.rawUri
+                        )
+                    )
+                } catch (e: Exception) {
+                    rejected++
+                    lastErr = e.message ?: "格式错误"
+                }
+            }
+
+            if (added.isNotEmpty()) {
+                saveNodes(context, added + existing)
+                setActiveNodeId(context, added.first().id)
+            }
+
+            val msg = when {
+                added.isNotEmpty() && rejected == 0 -> "成功校验并导入 \${added.size} 个有效节点"
+                added.isNotEmpty() -> "已导入 \${added.size} 个有效节点，拦截 \${rejected} 条无效链接"
+                else -> "导入失败：$lastErr"
+            }
+
+            mainHandler.post {
+                onDone(ProxyImportResult(added, rejected, msg))
+            }
         }
-        return added
     }
 
     fun deleteNode(context: Context, nodeId: String) {
@@ -840,6 +1764,8 @@ object InAppProxyManager {
                     put("id", n.id)
                     put("name", n.name)
                     put("protocol", n.protocol)
+                    put("server", n.server)
+                    put("port", n.port)
                     put("rawUri", n.rawUri)
                 }
             )
@@ -848,40 +1774,240 @@ object InAppProxyManager {
             .edit().putString("nodes_json", arr.toString()).apply()
     }
 
-    fun connect(context: Context, node: ImportedProxyNode?) {
-        isConnected = true
-        val proxyRule = when {
-            node != null && (node.rawUri.startsWith("http://", true) || node.rawUri.startsWith("socks5://", true)) ->
-                node.rawUri.substringBefore("#")
-            else -> "http://127.0.0.1:10809"
+    /**
+     * Real connection flow (runs off main thread):
+     * 1. Stops any previous tunnel
+     * 2. Starts real Xray-core (libv2ray.aar) on 127.0.0.1:10809 for vless/vmess/trojan/ss
+     *    OR prepares direct HTTP/SOCKS5 proxy
+     * 3. Performs a REAL HTTPS reachability probe through the proxy
+     * 4. ONLY marks connected + binds WebView ProxyController if the probe succeeds!
+     */
+    fun connectAsync(
+        context: Context,
+        node: ImportedProxyNode?,
+        onResult: (ProxyConnectResult) -> Unit
+    ) {
+        worker.execute {
+            stopXrayCoreInternal()
+            clearWebViewProxyInternal()
+            isConnected = false
+            lastLatencyMs = -1
+
+            if (node == null) {
+                mainHandler.post {
+                    onResult(ProxyConnectResult(false, -1, "请先导入至少一个有效节点"))
+                }
+                return@execute
+            }
+
+            try {
+                val isDirectHttpOrSocks =
+                    node.protocol.equals("HTTP", true) || node.protocol.equals("SOCKS5", true)
+
+                val probeHost: String
+                val probePort: Int
+                val webViewProxyRule: String
+
+                if (isDirectHttpOrSocks) {
+                    val uri = URI(node.rawUri.substringBefore("#"))
+                    probeHost = uri.host ?: throw IllegalArgumentException("代理主机无效")
+                    probePort = if (uri.port > 0) uri.port else 8080
+                    activeProxyScheme = if (node.protocol.equals("SOCKS5", true)) "socks5" else "http"
+                    webViewProxyRule = node.rawUri.substringBefore("#")
+                } else {
+                    if (!hasXrayKernel()) {
+                        mainHandler.post {
+                            onResult(
+                                ProxyConnectResult(
+                                    false,
+                                    -1,
+                                    "当前 APK 未内置 Xray 代理内核 (libv2ray.aar)，无法连接 \${node.protocol} 节点。请在电脑工程目录双击运行「1-双击自动下载代理内核(libv2ray.aar).bat」后重新打包 APK！"
+                                )
+                            )
+                        }
+                        return@execute
+                    }
+
+                    val xrayJson = XrayConfigBuilder.buildXrayJson(node.rawUri)
+                    startXrayCoreInternal(context, xrayJson)
+                    // Give local 127.0.0.1:10809 listener a short moment to bind
+                    Thread.sleep(550)
+
+                    probeHost = "127.0.0.1"
+                    probePort = XrayConfigBuilder.LOCAL_HTTP_PORT
+                    activeProxyScheme = "http"
+                    webViewProxyRule = "http://127.0.0.1:\${XrayConfigBuilder.LOCAL_HTTP_PORT}"
+                }
+
+                // REAL end-to-end connectivity probe through the proxy!
+                val latency = probeProxyConnectivity(probeHost, probePort, activeProxyScheme)
+                if (latency < 0) {
+                    stopXrayCoreInternal()
+                    mainHandler.post {
+                        onResult(
+                            ProxyConnectResult(
+                                false,
+                                -1,
+                                "连接失败：节点无响应或已失效（真实握手超时），请检查节点是否可用后重试"
+                            )
+                        )
+                    }
+                    return@execute
+                }
+
+                activeProxyHost = probeHost
+                activeProxyPort = probePort
+                isConnected = true
+                lastLatencyMs = latency
+                bindWebViewProxy(webViewProxyRule)
+
+                mainHandler.post {
+                    onResult(
+                        ProxyConnectResult(
+                            true,
+                            latency,
+                            "真连接成功 · 实测延迟 \${latency}ms（仅本应用内生效）"
+                        )
+                    )
+                }
+            } catch (e: Throwable) {
+                stopXrayCoreInternal()
+                isConnected = false
+                lastLatencyMs = -1
+                mainHandler.post {
+                    onResult(
+                        ProxyConnectResult(
+                            false,
+                            -1,
+                            "连接异常：\${e.message ?: e.javaClass.simpleName}"
+                        )
+                    )
+                }
+            }
         }
-        bindWebViewProxy(proxyRule)
     }
 
-    fun disconnect() {
-        isConnected = false
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            ProxyController.getInstance().clearProxyOverride(executor) {}
+    fun disconnect(onDone: (() -> Unit)? = null) {
+        worker.execute {
+            stopXrayCoreInternal()
+            clearWebViewProxyInternal()
+            isConnected = false
+            lastLatencyMs = -1
+            if (onDone != null) {
+                mainHandler.post(onDone)
+            }
         }
     }
 
-    fun bindWebViewProxy(proxyUrl: String = "http://127.0.0.1:10809") {
+    private fun startXrayCoreInternal(context: Context, xrayJson: String) {
+        val libClass = Class.forName("libv2ray.Libv2ray")
+        val callbackClass = Class.forName("libv2ray.CoreCallbackHandler")
+
+        val assetDir = File(context.filesDir, "xray_assets").apply { mkdirs() }.absolutePath
+        try {
+            val initMethod = libClass.getMethod("initCoreEnv", String::class.java, String::class.java)
+            initMethod.invoke(null, assetDir, "")
+        } catch (_: Throwable) {
+            // Optional on some libv2ray builds
+        }
+
+        val callbackProxy = JavaReflectProxy.newProxyInstance(
+            callbackClass.classLoader,
+            arrayOf(callbackClass)
+        ) { _, method, _ ->
+            when (method.returnType) {
+                Long::class.javaPrimitiveType, Long::class.java -> 0L
+                Int::class.javaPrimitiveType, Int::class.java -> 0
+                Boolean::class.javaPrimitiveType, Boolean::class.java -> false
+                else -> null
+            }
+        }
+
+        val newControllerMethod = libClass.getMethod("newCoreController", callbackClass)
+        val controller = newControllerMethod.invoke(null, callbackProxy)
+            ?: throw IllegalStateException("无法初始化 Xray CoreController")
+        xrayController = controller
+
+        // Support startLoop(String, Int), startLoop(String, Long) (gomobile int), and startLoop(String)
+        val start2 = controller.javaClass.methods.firstOrNull {
+            it.name == "startLoop" && it.parameterTypes.size == 2
+        }
+        if (start2 != null) {
+            val secondParam = start2.parameterTypes[1]
+            val tunFdArg: Any = if (secondParam == Long::class.javaPrimitiveType || secondParam == Long::class.java) 0L else 0
+            // tunFd = 0 -> pure local HTTP proxy mode (Method 2, no VpnService!)
+            start2.invoke(controller, xrayJson, tunFdArg)
+        } else {
+            val start1 = controller.javaClass.getMethod("startLoop", String::class.java)
+            start1.invoke(controller, xrayJson)
+        }
+    }
+
+    private fun stopXrayCoreInternal() {
+        val controller = xrayController ?: return
+        try {
+            val stopMethod = controller.javaClass.methods.firstOrNull { it.name == "stopLoop" }
+            stopMethod?.invoke(controller)
+        } catch (_: Throwable) {
+        } finally {
+            xrayController = null
+        }
+    }
+
+    private fun probeProxyConnectivity(host: String, port: Int, scheme: String): Int {
+        val proxyType = if (scheme.equals("socks5", true)) Proxy.Type.SOCKS else Proxy.Type.HTTP
+        val proxy = Proxy(proxyType, InetSocketAddress(host, port))
+        val endpoints = listOf(
+            "https://www.gstatic.com/generate_204",
+            "https://cp.cloudflare.com/generate_204"
+        )
+        for (urlStr in endpoints) {
+            var conn: HttpURLConnection? = null
+            try {
+                val start = System.currentTimeMillis()
+                conn = (URL(urlStr).openConnection(proxy) as HttpURLConnection).apply {
+                    connectTimeout = 6500
+                    readTimeout = 6500
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                }
+                val code = conn.responseCode
+                val elapsed = (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
+                if (code in 200..399) {
+                    return elapsed
+                }
+            } catch (_: Throwable) {
+                // Try next probe endpoint
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return -1
+    }
+
+    fun bindWebViewProxy(proxyUrl: String = "http://127.0.0.1:\${XrayConfigBuilder.LOCAL_HTTP_PORT}") {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
         try {
             val proxyConfig = ProxyConfig.Builder()
                 .addProxyRule(proxyUrl)
-                .addDirect()
                 .build()
-            ProxyController.getInstance().setProxyOverride(proxyConfig, executor) {}
+            ProxyController.getInstance().setProxyOverride(proxyConfig, worker) {}
         } catch (_: Exception) {
-            // Safe fallback if local proxy URI is malformed
+        }
+    }
+
+    private fun clearWebViewProxyInternal() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
+        try {
+            ProxyController.getInstance().clearProxyOverride(worker) {}
+        } catch (_: Exception) {
         }
     }
 }
 `
   );
 
-  // 3.4 SecureWebViewActivity.kt
+  // 3.5 SecureWebViewActivity.kt — Full Image/File UPLOAD + Image/File DOWNLOAD (https/blob/data -> MediaStore) + Stacked Layers!
   const flagSecureBlock = config.security.blockScreenshotFlagSecure
     ? `        window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
@@ -890,24 +2016,81 @@ object InAppProxyManager {
     : `        // FLAG_SECURE disabled by admin config`;
 
   const antiCopyBlock = config.security.blockCopyPaste
-    ? `        webView.isLongClickable = false
-        webView.setOnLongClickListener { true }
+    ? `        // 文本禁止长按复制；若长按的是网页图片，则弹出原生「保存图片到相册」菜单（全程不展示网址）
+        webView.setOnLongClickListener { view ->
+            val hit = (view as? WebView)?.hitTestResult
+            val imgUrl = hit?.extra
+            val isImg = hit?.type == WebView.HitTestResult.IMAGE_TYPE ||
+                hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+            if (isImg && !imgUrl.isNullOrBlank()) {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("图片操作")
+                    .setItems(arrayOf("保存图片到手机相册")) { _, _ ->
+                        handleWebViewDownload(
+                            view,
+                            imgUrl,
+                            view.settings.userAgentString ?: "Mozilla/5.0",
+                            null,
+                            "image/png"
+                        )
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            true
+        }
         webView.isHapticFeedbackEnabled = false`
-    : `        // Copy-paste lock disabled by admin config`;
+    : `        // 允许长按图片保存到手机相册（不展示网址）
+        webView.setOnLongClickListener { view ->
+            val hit = (view as? WebView)?.hitTestResult
+            val imgUrl = hit?.extra
+            val isImg = hit?.type == WebView.HitTestResult.IMAGE_TYPE ||
+                hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+            if (isImg && !imgUrl.isNullOrBlank()) {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("图片操作")
+                    .setItems(arrayOf("保存图片到手机相册")) { _, _ ->
+                        handleWebViewDownload(
+                            view,
+                            imgUrl,
+                            view.settings.userAgentString ?: "Mozilla/5.0",
+                            null,
+                            "image/png"
+                        )
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+                true
+            } else {
+                false
+            }
+        }`;
 
   root.file(
     `${baseJava}/ui/SecureWebViewActivity.kt`,
     `package ${pkg}.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.ContentValues
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Message
+import android.provider.MediaStore
 import android.text.TextUtils
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -916,15 +2099,24 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import ${pkg}.proxy.InAppProxyManager
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
 
 /**
- * 原生无地址栏安全容器（支持多窗口叠层）
- * - 左上角「‹ 返回」：返回当前页的上一页；若已是首页则关闭本层
- * - 右上角「退出」：直接销毁并关闭当前最顶层页面（含广告弹窗层），连点逐层退回封面页
+ * 原生无地址栏安全容器（支持多窗口叠层 + 图片/文件上传 + 图片/文件下载保存相册）
+ * - 左上角「‹ 返回」：返回当前页上一页；若已是首页则关闭本层
+ * - 右上角「退出」：直接关闭当前最顶层页面（含广告弹窗层），连点逐层退回封面页
+ * - 上传支持：完整实现 onShowFileChooser，点击网站上传按钮直接呼出系统相册/文件选择器（支持单选与多选）
+ * - 下载支持：完整支持 https://、data:image/...、blob:... 图片与文件下载，自动走应用内代理并保存到手机相册/下载目录
  */
 class SecureWebViewActivity : AppCompatActivity() {
 
@@ -932,6 +2124,30 @@ class SecureWebViewActivity : AppCompatActivity() {
     private lateinit var titleView: TextView
     private val webViewStack = ArrayDeque<WebView>()
     private var rootSiteTitle: String = "${escapeKotlinString(appLabel)}"
+    private val downloadExecutor = Executors.newSingleThreadExecutor()
+
+    // File / Image upload callback for WebChromeClient.onShowFileChooser
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uris: Array<Uri>? = if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            when {
+                data?.clipData != null -> {
+                    val clip = data.clipData!!
+                    Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                }
+                data?.data != null -> arrayOf(data.data!!)
+                else -> null
+            }
+        } else {
+            null
+        }
+        pendingFileCallback?.onReceiveValue(uris)
+        pendingFileCallback = null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1035,16 +2251,72 @@ ${flagSecureBlock}
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = true
             setSupportMultipleWindows(true)
             javaScriptCanOpenWindowsAutomatically = true
             cacheMode = WebSettings.LOAD_DEFAULT
+            // 允许读取相册 content:// URI 以支持网页上传图片，同时禁止 file:// 越权访问
+            allowContentAccess = true
             allowFileAccess = false
-            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             setSupportZoom(false)
         }
 ${antiCopyBlock}
 
+        // JS 桥接：支持现代网页通过 blob: URL 下载 AI 生成图或文件
+        webView.addJavascriptInterface(DownloadJsBridge(), "VaultDownloadBridge")
+
+        // 完整下载监听：自动处理 https://、data:image/...、blob:... 图片与文件
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            handleWebViewDownload(webView, url, userAgent, contentDisposition, mimeType)
+        }
+
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                pendingFileCallback?.onReceiveValue(null)
+                pendingFileCallback = filePathCallback
+
+                val acceptTypes = fileChooserParams?.acceptTypes
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?: emptyList()
+
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = when {
+                        acceptTypes.size == 1 && acceptTypes[0].contains("/") -> acceptTypes[0]
+                        acceptTypes.any {
+                            it.startsWith("image/", true) ||
+                                it.equals(".jpg", true) ||
+                                it.equals(".jpeg", true) ||
+                                it.equals(".png", true) ||
+                                it.equals(".webp", true)
+                        } -> "image/*"
+                        else -> "*/*"
+                    }
+                    if (acceptTypes.size > 1 && acceptTypes.all { it.contains("/") }) {
+                        putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes.toTypedArray())
+                    }
+                    if (fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                }
+
+                return try {
+                    fileChooserLauncher.launch(Intent.createChooser(intent, "选择要上传的图片或文件"))
+                    true
+                } catch (_: Exception) {
+                    pendingFileCallback?.onReceiveValue(null)
+                    pendingFileCallback = null
+                    Toast.makeText(this@SecureWebViewActivity, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
+                    false
+                }
+            }
+
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
@@ -1081,9 +2353,9 @@ ${antiCopyBlock}
                 val hardenJs = """
                     (function() {
                       var style = document.createElement('style');
-                      style.innerHTML = '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; }';
+                      style.innerHTML = 'body, p, span, div, a, h1, h2, h3 { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; } input, textarea { -webkit-user-select: text !important; user-select: text !important; }';
                       document.head.appendChild(style);
-                      ['copy', 'cut', 'paste', 'contextmenu', 'selectstart'].forEach(function(evt) {
+                      ['copy', 'cut', 'contextmenu'].forEach(function(evt) {
                         document.addEventListener(evt, function(e) { e.preventDefault(); return false; }, true);
                       });
                     })();
@@ -1092,6 +2364,162 @@ ${antiCopyBlock}
             }
         }
         return webView
+    }
+
+    private fun handleWebViewDownload(
+        webView: WebView,
+        url: String,
+        userAgent: String,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
+        val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            .ifBlank { "download_\${System.currentTimeMillis()}.png" }
+
+        when {
+            url.startsWith("blob:", true) -> {
+                Toast.makeText(this, "正在保存图片/文件...", Toast.LENGTH_SHORT).show()
+                val safeUrl = url.replace("\\\\", "\\\\\\\\").replace("'", "\\\\'")
+                val safeName = guessedName.replace("\\\\", "\\\\\\\\").replace("'", "\\\\'")
+                val js = """
+                    (function() {
+                      fetch('$safeUrl')
+                        .then(function(r) { return r.blob(); })
+                        .then(function(b) {
+                          var reader = new FileReader();
+                          reader.onloadend = function() {
+                            VaultDownloadBridge.saveDataUri(reader.result, '$safeName', b.type || 'image/png');
+                          };
+                          reader.readAsDataURL(b);
+                        })
+                        .catch(function() {
+                          VaultDownloadBridge.onDownloadError('无法读取网页缓存图片');
+                        });
+                    })();
+                """.trimIndent()
+                webView.evaluateJavascript(js, null)
+            }
+
+            url.startsWith("data:", true) -> {
+                Toast.makeText(this, "正在保存图片...", Toast.LENGTH_SHORT).show()
+                downloadExecutor.execute {
+                    saveDataUriToDevice(url, guessedName, mimeType ?: "image/png")
+                }
+            }
+
+            url.startsWith("http://", true) || url.startsWith("https://", true) -> {
+                Toast.makeText(this, "正在通过安全通道下载：$guessedName", Toast.LENGTH_SHORT).show()
+                val cookie = CookieManager.getInstance().getCookie(url)
+                downloadExecutor.execute {
+                    var conn: HttpURLConnection? = null
+                    try {
+                        val proxy = InAppProxyManager.getActiveJavaProxy()
+                        conn = (URL(url).openConnection(proxy) as HttpURLConnection).apply {
+                            connectTimeout = 15000
+                            readTimeout = 30000
+                            setRequestProperty("User-Agent", userAgent)
+                            if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+                        }
+                        val resolvedMime = conn.contentType?.substringBefore(";") ?: mimeType ?: "application/octet-stream"
+                        val bytes = conn.inputStream.use { it.readBytes() }
+                        saveBytesToDevice(bytes, guessedName, resolvedMime)
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            Toast.makeText(this, "下载失败：\${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    } finally {
+                        conn?.disconnect()
+                    }
+                }
+            }
+        }
+    }
+
+    inner class DownloadJsBridge {
+        @JavascriptInterface
+        fun saveDataUri(dataUri: String, filename: String, mimeType: String) {
+            downloadExecutor.execute {
+                saveDataUriToDevice(dataUri, filename, mimeType)
+            }
+        }
+
+        @JavascriptInterface
+        fun onDownloadError(msg: String) {
+            runOnUiThread {
+                Toast.makeText(this@SecureWebViewActivity, "下载失败：$msg", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun saveDataUriToDevice(dataUri: String, filename: String, fallbackMime: String) {
+        try {
+            val commaIdx = dataUri.indexOf(',')
+            if (commaIdx <= 0) throw IllegalArgumentException("无效图片数据")
+            val header = dataUri.substring(0, commaIdx)
+            val mime = Regex("data:([^;]+)").find(header)?.groupValues?.getOrNull(1) ?: fallbackMime
+            val b64 = dataUri.substring(commaIdx + 1)
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            saveBytesToDevice(bytes, filename, mime)
+        } catch (e: Exception) {
+            runOnUiThread {
+                Toast.makeText(this, "保存失败：\${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun saveBytesToDevice(bytes: ByteArray, rawFilename: String, mimeType: String) {
+        val isImage = mimeType.startsWith("image/", true)
+        val extFromMime = when {
+            mimeType.contains("png", true) -> "png"
+            mimeType.contains("webp", true) -> "webp"
+            mimeType.contains("gif", true) -> "gif"
+            mimeType.contains("jpeg", true) || mimeType.contains("jpg", true) -> "jpg"
+            else -> ""
+        }
+        val finalName = if (rawFilename.contains(".")) {
+            rawFilename
+        } else if (extFromMime.isNotEmpty()) {
+            "$rawFilename.$extFromMime"
+        } else {
+            rawFilename
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(
+                        MediaStore.MediaColumns.RELATIVE_PATH,
+                        if (isImage) Environment.DIRECTORY_PICTURES + "/${escapeKotlinString(appLabel)}"
+                        else Environment.DIRECTORY_DOWNLOADS + "/${escapeKotlinString(appLabel)}"
+                    )
+                }
+                val collection = if (isImage) {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                }
+                val itemUri = contentResolver.insert(collection, values)
+                    ?: throw IllegalStateException("无法创建系统媒体文件")
+                contentResolver.openOutputStream(itemUri)?.use { it.write(bytes) }
+            } else {
+                val dir = Environment.getExternalStoragePublicDirectory(
+                    if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+                )
+                if (!dir.exists()) dir.mkdirs()
+                FileOutputStream(File(dir, finalName)).use { it.write(bytes) }
+            }
+
+            runOnUiThread {
+                val destLabel = if (isImage) "手机相册" else "下载目录"
+                Toast.makeText(this, "已保存到$destLabel：$finalName", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            runOnUiThread {
+                Toast.makeText(this, "写入手机存储失败：\${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun pushWebViewLayer(webView: WebView) {
@@ -1136,6 +2564,8 @@ ${antiCopyBlock}
     }
 
     override fun onDestroy() {
+        pendingFileCallback?.onReceiveValue(null)
+        pendingFileCallback = null
         while (webViewStack.isNotEmpty()) {
             val wv = webViewStack.pop()
             webContainer.removeView(wv)
@@ -1147,7 +2577,7 @@ ${antiCopyBlock}
 `
   );
 
-  // 3.5 Complete Jetpack Compose MainActivity.kt (5-tab dock, 5 big covers per screen, click-to-activate modal, Profile with Random Account, Proxy, 3-level Image Tutorials, Contact & Enlargeable QR!)
+  // 3.6 Complete Jetpack Compose MainActivity.kt with REAL async proxy connection feedback, kernel detection & real error reporting!
   root.file(
     `${baseJava}/MainActivity.kt`,
     `package ${pkg}
@@ -1242,19 +2672,21 @@ fun VaultAppRoot(config: VaultConfig) {
     val context = LocalContext.current
     val deviceCode = remember { OfflineLicenseVerifier.getDeviceSecurityCode(context) }
     val accountPair = remember { OfflineLicenseVerifier.getOrCreateRandomAccount(context) }
+    val hasKernel = remember { InAppProxyManager.hasXrayKernel() }
 
     var activeTab by remember { mutableStateOf(config.categories.firstOrNull()?.id ?: "profile") }
     var unlockedIds by remember { mutableStateOf(OfflineLicenseVerifier.getUnlockedCategoryIds(context)) }
     var proxyNodes by remember { mutableStateOf(InAppProxyManager.loadNodes(context)) }
     var activeNodeId by remember { mutableStateOf(InAppProxyManager.getActiveNodeId(context)) }
     var isProxyConnected by remember { mutableStateOf(InAppProxyManager.isConnected) }
+    var isProxyConnecting by remember { mutableStateOf(false) }
+    var proxyLatencyMs by remember { mutableStateOf(InAppProxyManager.lastLatencyMs) }
+    var proxyStatusNotice by remember { mutableStateOf<String?>(null) }
 
-    // Click-to-activate modal target site
     var pendingActivationSite by remember { mutableStateOf<SiteModel?>(null) }
     var activationInput by remember { mutableStateOf("") }
     var activationError by remember { mutableStateOf<String?>(null) }
 
-    // Profile sub-navigation: home | network | tut_cats | tut_sites | tut_detail
     var profileView by remember { mutableStateOf("home") }
     var selectedTutCatId by remember { mutableStateOf(config.categories.firstOrNull()?.id ?: "cat_1") }
     var selectedTutSite by remember { mutableStateOf<SiteModel?>(null) }
@@ -1266,6 +2698,19 @@ fun VaultAppRoot(config: VaultConfig) {
             putExtra("EXTRA_TARGET_URL", site.targetUrl)
         }
         context.startActivity(intent)
+    }
+
+    fun startRealConnect(targetNode: ImportedProxyNode?) {
+        if (isProxyConnecting) return
+        isProxyConnecting = true
+        proxyStatusNotice = "正在建立隧道并实测海外连通性..."
+        InAppProxyManager.connectAsync(context, targetNode) { res ->
+            isProxyConnecting = false
+            isProxyConnected = res.success
+            proxyLatencyMs = res.latencyMs
+            proxyStatusNotice = res.message
+            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+        }
     }
 
     Scaffold(
@@ -1324,7 +2769,12 @@ fun VaultAppRoot(config: VaultConfig) {
                                 profileView = "network"
                             }) {
                                 Text(
-                                    text = if (isProxyConnected) "节点已连" else "未连节点",
+                                    text = when {
+                                        isProxyConnecting -> "测速连接中..."
+                                        isProxyConnected && proxyLatencyMs > 0 -> "已连 \${proxyLatencyMs}ms"
+                                        isProxyConnected -> "节点已连"
+                                        else -> "未连节点"
+                                    },
                                     color = if (isProxyConnected) Color(0xFF047857) else Color(0xFF64748B),
                                     fontSize = 12.sp
                                 )
@@ -1355,7 +2805,6 @@ fun VaultAppRoot(config: VaultConfig) {
                     }
                 }
             } else {
-                // ======================== TAB 5: 我的 ========================
                 when (profileView) {
                     "home" -> ProfileHomeScreen(
                         config = config,
@@ -1363,16 +2812,20 @@ fun VaultAppRoot(config: VaultConfig) {
                         nickname = accountPair.second,
                         deviceCode = deviceCode,
                         isProxyConnected = isProxyConnected,
+                        isProxyConnecting = isProxyConnecting,
+                        proxyLatencyMs = proxyLatencyMs,
                         nodeCount = proxyNodes.size,
                         unlockedCount = unlockedIds.size,
                         onToggleProxy = {
                             if (isProxyConnected) {
-                                InAppProxyManager.disconnect()
-                                isProxyConnected = false
+                                InAppProxyManager.disconnect {
+                                    isProxyConnected = false
+                                    proxyLatencyMs = -1
+                                    proxyStatusNotice = "已断开应用内代理"
+                                }
                             } else {
                                 val current = proxyNodes.find { it.id == activeNodeId } ?: proxyNodes.firstOrNull()
-                                InAppProxyManager.connect(context, current)
-                                isProxyConnected = true
+                                startRealConnect(current)
                             }
                         },
                         onOpenNetwork = { profileView = "network" },
@@ -1384,24 +2837,24 @@ fun VaultAppRoot(config: VaultConfig) {
                         nodes = proxyNodes,
                         activeNodeId = activeNodeId,
                         isConnected = isProxyConnected,
+                        isConnecting = isProxyConnecting,
+                        latencyMs = proxyLatencyMs,
+                        hasXrayKernel = hasKernel,
+                        statusNotice = proxyStatusNotice,
                         onBack = { profileView = "home" },
                         onImport = { raw ->
-                            val added = InAppProxyManager.importNodes(context, raw)
-                            proxyNodes = InAppProxyManager.loadNodes(context)
-                            activeNodeId = InAppProxyManager.getActiveNodeId(context)
-                            if (added.isNotEmpty()) {
-                                InAppProxyManager.connect(context, added.first())
-                                isProxyConnected = true
-                                Toast.makeText(context, "已导入 \${added.size} 个节点", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(context, "未识别到有效节点链接", Toast.LENGTH_SHORT).show()
+                            proxyStatusNotice = "正在校验节点链接..."
+                            InAppProxyManager.importNodesAsync(context, raw) { res ->
+                                proxyNodes = InAppProxyManager.loadNodes(context)
+                                activeNodeId = InAppProxyManager.getActiveNodeId(context)
+                                proxyStatusNotice = res.message
+                                Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
                             }
                         },
                         onSelectNode = { node ->
                             InAppProxyManager.setActiveNodeId(context, node.id)
                             activeNodeId = node.id
-                            InAppProxyManager.connect(context, node)
-                            isProxyConnected = true
+                            startRealConnect(node)
                         },
                         onDeleteNode = { node ->
                             InAppProxyManager.deleteNode(context, node.id)
@@ -1410,12 +2863,14 @@ fun VaultAppRoot(config: VaultConfig) {
                         },
                         onToggleConnect = {
                             if (isProxyConnected) {
-                                InAppProxyManager.disconnect()
-                                isProxyConnected = false
+                                InAppProxyManager.disconnect {
+                                    isProxyConnected = false
+                                    proxyLatencyMs = -1
+                                    proxyStatusNotice = "已断开应用内代理"
+                                }
                             } else {
                                 val cur = proxyNodes.find { it.id == activeNodeId } ?: proxyNodes.firstOrNull()
-                                InAppProxyManager.connect(context, cur)
-                                isProxyConnected = true
+                                startRealConnect(cur)
                             }
                         }
                     )
@@ -1449,7 +2904,6 @@ fun VaultAppRoot(config: VaultConfig) {
         }
     }
 
-    // ======================== CLICK-TO-ACTIVATE DIALOG ========================
     pendingActivationSite?.let { site ->
         val catName = config.categories.find { it.id == site.categoryId }?.fullName ?: "该板块"
         AlertDialog(
@@ -1520,7 +2974,6 @@ fun VaultAppRoot(config: VaultConfig) {
         )
     }
 
-    // ======================== ENLARGED QR DIALOG ========================
     if (showQrDialog && config.contact.enabled) {
         val qrBitmap = remember(config.contact.qrAsset) {
             ConfigDecryptor.loadAssetBitmap(context, config.contact.qrAsset)
@@ -1658,6 +3111,8 @@ fun ProfileHomeScreen(
     nickname: String,
     deviceCode: String,
     isProxyConnected: Boolean,
+    isProxyConnecting: Boolean,
+    proxyLatencyMs: Int,
     nodeCount: Int,
     unlockedCount: Int,
     onToggleProxy: () -> Unit,
@@ -1679,7 +3134,6 @@ fun ProfileHomeScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Random Account + Device Security Code
             Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1711,7 +3165,6 @@ fun ProfileHomeScreen(
                 }
             }
 
-            // Network Proxy Card (Method 2)
             Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -1721,15 +3174,31 @@ fun ProfileHomeScreen(
                     ) {
                         Column {
                             Text("网络连接", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                            Text("方式二：仅应用内代理（共 $nodeCount 个节点）", fontSize = 12.sp, color = Color(0xFF64748B))
+                            Text(
+                                text = when {
+                                    isProxyConnecting -> "正在实测节点连通性..."
+                                    isProxyConnected && proxyLatencyMs > 0 -> "已真连接 · 实测 \${proxyLatencyMs}ms"
+                                    else -> "仅应用内代理（共 $nodeCount 个节点）"
+                                },
+                                fontSize = 12.sp,
+                                color = if (isProxyConnected) Color(0xFF047857) else Color(0xFF64748B)
+                            )
                         }
                         Button(
+                            enabled = !isProxyConnecting,
                             onClick = onToggleProxy,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (isProxyConnected) Color(0xFF059669) else Color(0xFF0F172A)
                             )
                         ) {
-                            Text(if (isProxyConnected) "已连接" else "一键连接", fontSize = 12.sp)
+                            Text(
+                                when {
+                                    isProxyConnecting -> "连接中"
+                                    isProxyConnected -> "断开"
+                                    else -> "连接"
+                                },
+                                fontSize = 12.sp
+                            )
                         }
                     }
                     HorizontalDivider(color = Color(0xFFF1F5F9))
@@ -1744,7 +3213,6 @@ fun ProfileHomeScreen(
                 }
             }
 
-            // Learning Tutorials Entry
             Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenTutorials).padding(16.dp),
@@ -1759,7 +3227,6 @@ fun ProfileHomeScreen(
                 }
             }
 
-            // Custom Contact & QR Card
             if (config.contact.enabled) {
                 val qrBmp = remember(config.contact.qrAsset) {
                     ConfigDecryptor.loadAssetBitmap(context, config.contact.qrAsset)
@@ -1820,6 +3287,10 @@ fun NetworkNodesScreen(
     nodes: List<ImportedProxyNode>,
     activeNodeId: String?,
     isConnected: Boolean,
+    isConnecting: Boolean,
+    latencyMs: Int,
+    hasXrayKernel: Boolean,
+    statusNotice: String?,
     onBack: () -> Unit,
     onImport: (String) -> Unit,
     onSelectNode: (ImportedProxyNode) -> Unit,
@@ -1831,33 +3302,76 @@ fun NetworkNodesScreen(
         TopAppBar(
             colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") } },
-            title = { Text("网络连接 · 内置节点", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+            title = { Text("网络连接 · 真实代理", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
         )
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Honest Xray kernel detection banner
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (hasXrayKernel) Color(0xFFECFDF5) else Color(0xFFFFFBEB),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = if (hasXrayKernel) "Xray 底层代理内核已就绪 (libv2ray.aar)" else "未检测到 Xray 内核 (libv2ray.aar)",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = if (hasXrayKernel) Color(0xFF065F46) else Color(0xFF92400E)
+                    )
+                    Text(
+                        text = if (hasXrayKernel) {
+                            "支持真连 vless / vmess / trojan / ss / http / socks5 节点，仅对本应用内网页生效。"
+                        } else {
+                            "当前仅支持 http:// 与 socks5:// 代理。如需连接 vless/vmess/trojan/ss，请在电脑打包前运行「1-双击自动下载代理内核(libv2ray.aar).bat」并重新打包 APK。"
+                        },
+                        fontSize = 11.5.sp,
+                        color = if (hasXrayKernel) Color(0xFF047857) else Color(0xFFB45309)
+                    )
+                }
+            }
+
             Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.padding(16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text(if (isConnected) "应用内代理已开启" else "应用内代理未开启", fontWeight = FontWeight.SemiBold)
-                        Text("仅本软件内生效，不接管系统网络", fontSize = 12.sp, color = Color(0xFF64748B))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            when {
+                                isConnecting -> "正在握手并实测连通性..."
+                                isConnected && latencyMs > 0 -> "已真连接 · 延迟 \${latencyMs}ms"
+                                isConnected -> "应用内代理已连接"
+                                else -> "应用内代理未连接"
+                            },
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text("仅本软件内生效，测通海外才显示已连接", fontSize = 12.sp, color = Color(0xFF64748B))
                     }
-                    Switch(checked = isConnected, onCheckedChange = { onToggleConnect() })
+                    if (isConnecting) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                    } else {
+                        Switch(checked = isConnected, onCheckedChange = { onToggleConnect() })
+                    }
+                }
+            }
+
+            if (!statusNotice.isNullOrBlank()) {
+                Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFFEFF6FF), modifier = Modifier.fillMaxWidth()) {
+                    Text(statusNotice, modifier = Modifier.padding(12.dp), fontSize = 12.sp, color = Color(0xFF1E3A8A))
                 }
             }
 
             Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("导入任意节点链接", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text("导入有效节点或订阅链接", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     OutlinedTextField(
                         value = inputUri,
                         onValueChange = { inputUri = it },
-                        placeholder = { Text("粘贴 vless:// / vmess:// / trojan:// / ss:// / hysteria2:// / http://", fontSize = 12.sp) },
+                        placeholder = { Text("粘贴 vless:// / vmess:// / trojan:// / ss:// / http:// 或订阅地址", fontSize = 12.sp) },
                         minLines = 3,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1867,7 +3381,7 @@ fun NetworkNodesScreen(
                             inputUri = ""
                         },
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text("解析并导入节点") }
+                    ) { Text("严格校验并导入节点") }
                 }
             }
 
@@ -1885,7 +3399,12 @@ fun NetworkNodesScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(node.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text(node.protocol, fontSize = 11.sp, color = Color(0xFF64748B), fontFamily = FontFamily.Monospace)
+                            Text(
+                                "\${node.protocol} · \${node.server}:\${node.port}",
+                                fontSize = 11.sp,
+                                color = Color(0xFF64748B),
+                                fontFamily = FontFamily.Monospace
+                            )
                         }
                         IconButton(onClick = { onDeleteNode(node) }) {
                             Icon(Icons.Filled.Delete, contentDescription = "删除", tint = Color(0xFF94A3B8))
@@ -2012,34 +3531,32 @@ fun TutorialImageViewerScreen(
   root.file(
     'README-小白打包教程.txt',
     `============================================================
-  ${appLabel} — Android Studio 一键打包成品 APK 说明
+  ${appLabel} — 全自动签名一键出 APK 教程（告别 unsigned 坑）
 ============================================================
 
-一、打包前只需在电脑安装 1 个免费软件：
-  - Android Studio（官网：https://developer.android.com/studio）
-  - 提示：首次打开 Android Studio 下载编译组件时，请先开启电脑网络代理，避免卡住。
+一、最省心的 3 步双击出包法（全程不用改任何代码、不用点签名向导！）：
+  0. 把压缩包解压到纯英文路径（例如 D:\\AppBuild\\${rootFolderName}）。
+  1. 先开电脑梯子，双击【1-双击自动下载代理内核(libv2ray.aar).bat】，
+     等它把 Xray 真代理内核下载到 app\\libs\\libv2ray.aar。
+  2. 第一次打包双击【2-双击生成固定签名密钥(只需运行一次).bat】，
+     它会自动把你的固定签名证书生成到：${normalizedKsPath}
+     （以后每次重新导出工程包，因为这个固定路径的文件还在，这步都不用再点！）
+  3. 双击【3-双击一键打包正式签名APK.bat】，
+     自动清理并编译签好名的 release 包，完成后会自动弹出文件夹并选中：
+     「成品-已签名-app-release.apk」（直接发手机安装，绝不是 unsigned 包！）。
 
-二、3 步直接出 APK 安装包：
-  第 1 步：把当前压缩包解压到英文路径文件夹（例如 D:\\MyApp\\${rootFolderName}，路径尽量不要带中文或空格）。
-  第 2 步：打开 Android Studio -> 点击 "Open" -> 选中解压出来的「${rootFolderName}」文件夹。
-          等待右下角进度条 "Gradle Sync" 自动完成（首次大概需要 2~5 分钟）。
-  第 3 步：点击顶部菜单栏：
-          Build -> Generate Signed App Bundle / APK...
-          -> 选择 APK -> Next
-          -> 首次打包点 "Create new..." 生成一个签名钥匙文件(.jks)并记住密码 -> Next
-          -> 选择 "release" -> Finish！
-          打包完成后，右下角弹窗点 "locate" 就能看到成品 app-release.apk！
+二、如果你习惯在 Android Studio 里打包（也已帮你配好自动签名）：
+  1. 用 Android Studio 点 Open 打开本文件夹，等右下角 Gradle Sync 完成。
+  2. 在左下角打开「Build Variants」，把 Active Build Variant 从 debug 切成 release。
+  3. 点顶部菜单 Build -> Clean Project，再点 Build -> Build APK(s)，
+     就能直接打出已签名的 app\\build\\outputs\\apk\\release\\app-release.apk！
+  （同时也保留了 Build -> Generate Signed App Bundle / APK 向导作为兜底方案）
 
-三、本工程包已自动包含：
-  - 应用名称：${appLabel}
-  - 应用包名：${pkg}
-  - 加密配置：app/src/main/assets/config.dat（AES-256-GCM 密文，共 ${packedSites.length} 个隐藏网址）
-  - 本地图片：app/src/main/assets/media/（共 ${mediaSeq} 张封面图、教程介绍长图与客服二维码）
-  - 离线验签：已写入与你电脑端「离线发卡器」完全一致的签名主密钥
-  - 交互特性：封面常显点进再弹激活码、左上返回/右上逐层退出防广告、禁复制防截屏
-
-四、以后如何更新网站？
-  直接在你本地的「${appLabel} Studio」管理页面修改网站、封面图或教程图 -> 点「一键导出 Android Studio 完整工程包(.zip)」-> 解压打开重新 Build 即可（或者只替换旧工程里的 assets/config.dat 与 assets/media/ 目录）。
+三、安全与防踩坑说明（已自动内置）：
+  - 签名密码统一放在 keystore.properties（已加入 .gitignore，不硬编码进 build.gradle.kts）。
+  - app/build.gradle.kts 已正确绑定 signingConfig = signingConfigs.getByName("release")，
+    且自动兼容路径斜杠与 Windows 隐藏后缀 (.jks.jks) 检测，根治 Keystore not found 与 unsigned 问题。
+  - 共打包 ${packedSites.length} 个 AES-256-GCM 加密网站 + ${mediaSeq} 张本地图片素材。
 `
   );
 

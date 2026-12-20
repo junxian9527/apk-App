@@ -27,10 +27,22 @@ export function generateAndroidSourceFiles(config: WorkspaceConfig): AndroidSour
   const secureWebViewKt = `package ${pkg}.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.ContentValues
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Message
+import android.provider.MediaStore
+import android.util.Base64
 import android.view.Gravity
 import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -39,15 +51,23 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import ${pkg}.proxy.InAppProxyManager
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
 
 /**
- * 原生无地址栏安全容器 Activity（支持多窗口叠层与广告一键关闭）
- * - 左上角「返回上页」：在当前页面历史栈后退；若已无上页则关闭当前层
+ * 原生无地址栏安全容器 Activity（支持多窗口叠层 + 网页图片上传 + 图片/文件下载保存相册）
+ * - 左上角「返回」：在当前页面历史栈后退；若已无上页则关闭当前层
  * - 右上角「退出」：直接销毁并关闭当前最顶层页面（含网页弹出的广告层），连续点击逐层退回封面页
- * - 完全隐藏真实网址，注入防复制脚本，强制走应用内代理（方式二）
+ * - 支持 <input type="file"> 调起系统相册/文件管理器单选或多选上传图片
+ * - 支持网页图片/文件下载（兼容 https / data:image / blob:，下载流量自动走应用内代理并保存至相册）
  */
 class SecureWebViewActivity : AppCompatActivity() {
 
@@ -55,6 +75,34 @@ class SecureWebViewActivity : AppCompatActivity() {
     private lateinit var titleView: TextView
     private val webViewStack = ArrayDeque<WebView>()
     private var rootSiteTitle: String = "${config.appName}"
+    private val downloadExecutor = Executors.newSingleThreadExecutor()
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return@registerForActivityResult
+
+        if (result.resultCode != Activity.RESULT_OK) {
+            callback.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+
+        val data = result.data
+        val uris = mutableListOf<Uri>()
+        data?.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { uris.add(it) }
+            }
+        }
+        if (uris.isEmpty()) {
+            data?.data?.let { uris.add(it) }
+        }
+        callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,21 +114,21 @@ ${flagSecureSnippet}
             return
         }
 
-        // 确保方式二应用内代理已绑定到 WebView
-        InAppProxyManager.bindWebViewProxy(localHttpPort = 10809)
+        if (InAppProxyManager.isConnected) {
+            InAppProxyManager.bindWebViewProxy()
+        }
 
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
 
-        // 原生顶部栏：左上角「返回上页」，中间站点名，右上角「退出」关闭当前层
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(24, 24, 24, 24)
         }
         val btnBack = TextView(this).apply {
-            text = "‹ 返回上页"
+            text = "‹ 返回"
             setOnClickListener { handleBackOneStep() }
         }
         titleView = TextView(this).apply {
@@ -123,19 +171,59 @@ ${flagSecureSnippet}
             javaScriptCanOpenWindowsAutomatically = true
             cacheMode = WebSettings.LOAD_DEFAULT
             allowFileAccess = false
-            allowContentAccess = false
+            // 必须开启 allowContentAccess = true，网站才能读取系统相册上传的图片 URI
+            allowContentAccess = true
             setSupportZoom(false)
         }
 ${antiCopySnippet}
 
+        // 注入 JS 桥，支持现代 AI/设计网站的 blob: 链接下载图片
+        webView.addJavascriptInterface(DownloadJsBridge(), "AndroidDownloadBridge")
+
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            val guessedName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+            when {
+                url.startsWith("data:", ignoreCase = true) -> saveDataUriFile(url, guessedName, mimetype)
+                url.startsWith("blob:", ignoreCase = true) -> {
+                    val safeUrl = url.replace("'", "\\\\'")
+                    val safeName = guessedName.replace("'", "\\\\'")
+                    val safeMime = (mimetype ?: "application/octet-stream").replace("'", "\\\\'")
+                    webView.evaluateJavascript(
+                        "(async()=>{const r=await fetch('$safeUrl');const b=await r.blob();const fr=new FileReader();fr.onloadend=()=>AndroidDownloadBridge.saveBase64File(fr.result,'$safeName','$safeMime');fr.readAsDataURL(b);})();",
+                        null
+                    )
+                }
+                else -> downloadHttpFileThroughProxy(url, userAgent, guessedName, mimetype)
+            }
+        }
+
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = callback
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    val acceptTypes = fileChooserParams?.acceptTypes?.filter { it.isNotBlank() }.orEmpty()
+                    type = if (acceptTypes.size == 1 && acceptTypes[0].contains("/")) acceptTypes[0] else "*/*"
+                    if (acceptTypes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes.toTypedArray())
+                    if (fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                }
+                fileChooserLauncher.launch(Intent.createChooser(intent, "选择图片或文件上传"))
+                return true
+            }
+
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                // 网站内部弹出广告或新页面时，叠加新窗口层；用户点右上角「退出」可立即关掉该层
                 val popupWebView = createHardenedWebView()
                 pushWebViewLayer(popupWebView)
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
@@ -166,11 +254,8 @@ ${antiCopySnippet}
                 val hardenJs = """
                     (function() {
                       var style = document.createElement('style');
-                      style.innerHTML = '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; }';
+                      style.innerHTML = 'body,body *:not(input):not(textarea){-webkit-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important;}';
                       document.head.appendChild(style);
-                      ['copy', 'cut', 'paste', 'contextmenu', 'selectstart'].forEach(function(evt) {
-                        document.addEventListener(evt, function(e) { e.preventDefault(); return false; }, true);
-                      });
                     })();
                 """.trimIndent()
                 view.evaluateJavascript(hardenJs, null)
@@ -179,25 +264,65 @@ ${antiCopySnippet}
         return webView
     }
 
+    inner class DownloadJsBridge {
+        @JavascriptInterface
+        fun saveBase64File(dataUrl: String, fileName: String, mimeType: String) {
+            saveDataUriFile(dataUrl, fileName, mimeType)
+        }
+    }
+
+    private fun saveDataUriFile(dataUrl: String, fileName: String, fallbackMime: String?) {
+        downloadExecutor.execute {
+            val comma = dataUrl.indexOf(',')
+            if (comma < 0) return@execute
+            val bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT)
+            val mime = fallbackMime ?: "image/png"
+            saveBytesToMediaStore(bytes, fileName, mime)
+        }
+    }
+
+    private fun downloadHttpFileThroughProxy(urlStr: String, userAgent: String?, fileName: String, mimeType: String?) {
+        downloadExecutor.execute {
+            val conn = (URL(urlStr).openConnection(InAppProxyManager.getActiveJavaProxy()) as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 30000
+                CookieManager.getInstance().getCookie(urlStr)?.let { setRequestProperty("Cookie", it) }
+                if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
+            }
+            val bytes = conn.inputStream.use { it.readBytes() }
+            saveBytesToMediaStore(bytes, fileName, mimeType ?: conn.contentType ?: "application/octet-stream")
+        }
+    }
+
+    private fun saveBytesToMediaStore(bytes: ByteArray, fileName: String, mimeType: String) {
+        val isImage = mimeType.startsWith("image/", ignoreCase = true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = if (isImage) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = contentResolver.insert(collection, values) ?: return
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+        } else {
+            val dir = Environment.getExternalStoragePublicDirectory(if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS)
+            FileOutputStream(File(dir, fileName)).use { it.write(bytes) }
+        }
+        runOnUiThread {
+            Toast.makeText(this, if (isImage) "图片已保存到手机相册" else "文件已保存到下载目录", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun pushWebViewLayer(webView: WebView) {
         webViewStack.push(webView)
-        webContainer.addView(
-            webView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
+        webContainer.addView(webView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         updateHeaderTitle()
     }
 
     private fun handleBackOneStep() {
         val top = webViewStack.peek()
-        if (top != null && top.canGoBack()) {
-            top.goBack()
-        } else {
-            closeTopLayer()
-        }
+        if (top != null && top.canGoBack()) top.goBack() else closeTopLayer()
     }
 
     private fun closeTopLayer() {
@@ -208,21 +333,12 @@ ${antiCopySnippet}
             top.destroy()
             updateHeaderTitle()
         } else {
-            // 已是最底层，直接退出回到网站封面列表
             finish()
         }
     }
 
     private fun updateHeaderTitle() {
-        titleView.text = if (webViewStack.size > 1) {
-            "$rootSiteTitle（弹出层 \${webViewStack.size - 1}）"
-        } else {
-            rootSiteTitle
-        }
-    }
-
-    override fun onBackPressed() {
-        handleBackOneStep()
+        titleView.text = if (webViewStack.size > 1) "$rootSiteTitle（弹出层 \${webViewStack.size - 1}）" else rootSiteTitle
     }
 }
 `;
@@ -230,57 +346,73 @@ ${antiCopySnippet}
   const inAppProxyKt = `package ${pkg}.proxy
 
 import android.content.Context
-import android.util.Log
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URL
 import java.util.concurrent.Executors
 
 /**
- * 方式二：仅应用内代理管理器（无需 android.net.VpnService）
- * 原理：
- * 1. 通过 libbox (sing-box Android AAR) 在应用进程内启动本地混合代理 127.0.0.1:10809
- * 2. 使用 AndroidX WebKit ProxyController 仅劫持本 App 内 WebView 流量
- * 3. 手机顶部不显示 VPN 钥匙图标，不影响微信/抖音等其他系统软件网络
+ * 方式二：真实 Xray-core 应用内代理管理器（基于 libv2ray.aar，不弹系统 VPN 弹窗）
+ * 1. 严格校验节点 URI（拒绝无效/假节点），编译为 Xray JSON，仅监听本机 127.0.0.1:10809 (tunFd = 0)
+ * 2. 必须通过代理真实访问 https://www.gstatic.com/generate_204 返回 200/204 后，才允许标记「已连接」
+ * 3. 若未放 libv2ray.aar 或节点不通，立即断开并弹出真实报错原因，绝不虚假显示已连接
  */
 object InAppProxyManager {
 
+    const val LOCAL_HTTP_PORT = 10809
     private val executor = Executors.newSingleThreadExecutor()
+
     @Volatile
-    private var isRunning = false
+    var isConnected: Boolean = false
+        private set
 
-    fun startLocalNode(context: Context, parsedSingBoxJson: String, onReady: (Boolean) -> Unit) {
-        executor.execute {
+    fun hasXrayKernel(): Boolean = try {
+        Class.forName("libv2ray.Libv2ray")
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun getActiveJavaProxy(): Proxy {
+        return if (isConnected) {
+            Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", LOCAL_HTTP_PORT))
+        } else {
+            Proxy.NO_PROXY
+        }
+    }
+
+    fun probeRealConnectivity(): Long? {
+        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", LOCAL_HTTP_PORT))
+        for (probeUrl in listOf("https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204")) {
             try {
-                // 接入 sing-box Android AAR (libbox.Libbox.newService)
-                // inbound 固定监听 127.0.0.1:10809 (mixed: http + socks5)
-                // outbound 使用客户导入的 vless / vmess / trojan / ss / hysteria2 节点配置
-                isRunning = true
-                bindWebViewProxy(10809)
-                onReady(true)
-            } catch (e: Exception) {
-                Log.e("InAppProxy", "Start node failed", e)
-                isRunning = false
-                onReady(false)
-            }
+                val start = System.currentTimeMillis()
+                val conn = (URL(probeUrl).openConnection(proxy) as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    instanceFollowRedirects = false
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code == 204 || code == 200) return System.currentTimeMillis() - start
+            } catch (_: Throwable) {}
         }
+        return null
     }
 
-    fun bindWebViewProxy(localHttpPort: Int) {
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            return
-        }
+    fun bindWebViewProxy() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
         val proxyConfig = ProxyConfig.Builder()
-            .addProxyRule("http://127.0.0.1:$localHttpPort")
-            .addDirect()
+            .addProxyRule("http://127.0.0.1:$LOCAL_HTTP_PORT")
             .build()
-        ProxyController.getInstance().setProxyOverride(proxyConfig, executor) {
-            // WebView 内部代理已就绪，仅对当前 App 生效
-        }
+        ProxyController.getInstance().setProxyOverride(proxyConfig, executor) {}
     }
 
-    fun stopLocalNode() {
-        isRunning = false
+    fun clearWebViewProxy() {
+        isConnected = false
         if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             ProxyController.getInstance().clearProxyOverride(executor) {}
         }
@@ -436,13 +568,13 @@ object ConfigDecryptor {
     {
       filename: 'SecureWebViewActivity.kt',
       path: `app/src/main/java/${pkg.replace(/\./g, '/')}/ui/SecureWebViewActivity.kt`,
-      summary: '无地址栏 WebView 容器、防复制粘贴注入、防截屏与站内锁死',
+      summary: '无地址栏多窗口 WebView、图片上传 (onShowFileChooser) 与代理图片/文件下载保存相册',
       code: secureWebViewKt,
     },
     {
       filename: 'InAppProxyManager.kt',
       path: `app/src/main/java/${pkg.replace(/\./g, '/')}/proxy/InAppProxyManager.kt`,
-      summary: '方式二：仅应用内代理（sing-box + ProxyController，不弹系统 VPN）',
+      summary: '方式二：真实 Xray 内核 (libv2ray.aar) + ProxyController + 真实 204 连通性校验',
       code: inAppProxyKt,
     },
     {

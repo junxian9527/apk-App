@@ -6,7 +6,7 @@
 2. 将本项目源码下载并解压到电脑桌面（例如 `D:\XingLianStudio`）。
 3. 在该文件夹地址栏输入 `cmd` 回车打开黑色命令行窗口，依次输入：
    ```bash
-   npm install
+   npm install --legacy-peer-deps
    npm run dev
    ```
    然后浏览器打开终端里显示的 `http://localhost:3000` 即可离线长期使用！

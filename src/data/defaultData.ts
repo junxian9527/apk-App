@@ -63,6 +63,13 @@ export const DEFAULT_WORKSPACE_CONFIG: WorkspaceConfig = {
     note: '请先复制上方「设备安全码」发送给客服，扫码添加即可获取对应板块激活码',
     qrImage: undefined,
   },
+  signing: {
+    autoSignEnabled: true,
+    keystorePath: 'D:/AndroidKey/xinglian-release.jks',
+    storePassword: 'XingLian2026!',
+    keyAlias: 'xinglian_release',
+    keyPassword: 'XingLian2026!',
+  },
   categories: [
     {
       id: 'cat_1',

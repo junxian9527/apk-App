@@ -363,42 +363,78 @@ export function parseProxyNodeInput(rawInput: string): ProxyNode[] {
     else if (line.startsWith('vmess://')) protocol = 'VMess';
     else if (line.startsWith('trojan://')) protocol = 'Trojan';
     else if (line.startsWith('ss://')) protocol = 'Shadowsocks';
-    else if (line.startsWith('hysteria2://') || line.startsWith('hy2://')) protocol = 'Hysteria2';
     else if (line.startsWith('http://') || line.startsWith('https://')) protocol = 'Subscription';
 
     if (!protocol) return;
 
     let name = `导入节点 ${index + 1}`;
-    let server = 'edge-node.internal';
-    let port = 443;
+    let server = '';
+    let port = 0;
     let region = '海外专线';
 
     try {
       if (protocol === 'VMess') {
-        const b64 = line.slice('vmess://'.length);
+        const b64 = line.slice('vmess://'.length).trim();
         const decoded = JSON.parse(atob(b64));
-        name = decoded.ps || name;
-        server = decoded.add || server;
-        port = Number(decoded.port) || 443;
+        const host = String(decoded.add || '').trim();
+        const p = Number(decoded.port);
+        const uid = String(decoded.id || '').trim();
+        if (!host || !uid || !Number.isFinite(p) || p < 1 || p > 65535) return;
+        name = String(decoded.ps || `${host}:${p}`);
+        server = host;
+        port = p;
       } else if (protocol === 'Subscription') {
         const url = new URL(line);
+        if (!url.hostname || !url.hostname.includes('.')) return;
         name = `订阅源 (${url.hostname.slice(0, 18)})`;
         server = url.hostname;
         port = Number(url.port) || 443;
         region = '多区订阅';
+      } else if (protocol === 'Shadowsocks') {
+        const hashIdx = line.indexOf('#');
+        const mainPart = (hashIdx !== -1 ? line.slice(5, hashIdx) : line.slice(5)).trim();
+        if (hashIdx !== -1) {
+          name = decodeURIComponent(line.slice(hashIdx + 1)) || name;
+        }
+        let hostPort = '';
+        if (mainPart.includes('@')) {
+          const [userInfo, hp] = mainPart.split('@');
+          if (!userInfo || !hp) return;
+          hostPort = hp;
+        } else {
+          const decoded = atob(mainPart);
+          const atIdx = decoded.lastIndexOf('@');
+          if (atIdx <= 0) return;
+          hostPort = decoded.slice(atIdx + 1);
+        }
+        const colonIdx = hostPort.lastIndexOf(':');
+        if (colonIdx <= 0) return;
+        const host = hostPort.slice(0, colonIdx).replace(/^\[|\]$/g, '');
+        const p = Number(hostPort.slice(colonIdx + 1).split(/[/?]/)[0]);
+        if (!host || !Number.isFinite(p) || p < 1 || p > 65535) return;
+        server = host;
+        port = p;
       } else {
+        // VLESS or Trojan: must contain user/password + '@' + valid host + valid port
         const hashIdx = line.indexOf('#');
         if (hashIdx !== -1) {
           name = decodeURIComponent(line.slice(hashIdx + 1)) || name;
         }
         const normalized = line.replace(/^[a-z0-9]+:\/\//i, 'https://');
         const url = new URL(normalized);
-        server = url.hostname || server;
-        port = Number(url.port) || 443;
+        if (!url.username || !url.hostname || (!url.hostname.includes('.') && !url.hostname.includes(':'))) {
+          return;
+        }
+        const p = Number(url.port) || 443;
+        if (!Number.isFinite(p) || p < 1 || p > 65535) return;
+        server = url.hostname;
+        port = p;
       }
     } catch {
-      // Fallback to safe defaults if custom non-standard URI syntax is pasted
+      return;
     }
+
+    if (!server || port < 1 || port > 65535) return;
 
     if (/日本|JP|Tokyo|Osaka/i.test(name)) region = '日本 · 东京';
     else if (/新加坡|SG|Singapore/i.test(name)) region = '新加坡';

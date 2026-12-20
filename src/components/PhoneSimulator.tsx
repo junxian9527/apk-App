@@ -5,6 +5,7 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Download,
   Globe,
   KeyRound,
   Layers,
@@ -17,6 +18,7 @@ import {
   Sparkles,
   Trash2,
   Unlock,
+  Upload,
   User,
   Video,
   Wifi,
@@ -132,6 +134,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   const [openSite, setOpenSite] = useState<SiteEntry | null>(null);
   const [webViewLayers, setWebViewLayers] = useState<WebViewLayer[]>([]);
   const [webViewNotice, setWebViewNotice] = useState<string | null>(null);
+  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
 
   // Modals triggered when clicking a website cover
   const [pendingSiteNeedsActivation, setPendingSiteNeedsActivation] = useState<SiteEntry | null>(
@@ -407,12 +410,12 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
 
   const handleImportNodes = () => {
     if (!nodeInputText.trim()) {
-      setNodeImportFeedback('请粘贴 vless://、vmess://、trojan://、ss://、hysteria2:// 或订阅链接');
+      setNodeImportFeedback('请粘贴完整的 vless://、vmess://、trojan://、ss:// 或订阅链接');
       return;
     }
     const parsed = parseProxyNodeInput(nodeInputText);
     if (parsed.length === 0) {
-      setNodeImportFeedback('未识别到有效节点协议，请检查链接前缀是否正确');
+      setNodeImportFeedback('节点格式无效，已拒绝导入（必须包含合法协议、账号/密钥与服务器地址端口）');
       return;
     }
     onUpdateDevice((prev) => ({
@@ -422,8 +425,8 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
       isProxyConnected: true,
     }));
     setNodeInputText('');
-    setNodeImportFeedback(`已成功导入 ${parsed.length} 个节点并切换为应用内代理`);
-    window.setTimeout(() => setNodeImportFeedback(null), 2600);
+    setNodeImportFeedback(`格式校验通过，已导入 ${parsed.length} 个节点（真机 APK 中将自动测通 204 延迟）`);
+    window.setTimeout(() => setNodeImportFeedback(null), 3000);
   };
 
   const handleTestAllLatency = () => {
@@ -662,6 +665,47 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                           <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                         </button>
                       ))}
+                    </div>
+
+                    {/* Interactive Image Upload & Download Capability Preview */}
+                    <div className="bg-white rounded-xl border border-slate-200/80 p-3.5 space-y-2.5">
+                      <div className="text-[12px] font-semibold text-slate-900">
+                        网页图片上传 / 下载（APK 内已原生打通）
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors">
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>测试上传图片</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (file) {
+                                setUploadedFileName(file.name);
+                                showSecurityNotice(`已选择图片「${file.name}」，真机可直接上传至网站`);
+                              }
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            showSecurityNotice('下载已走应用内代理通道，图片将自动保存至手机相册');
+                          }}
+                          className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>测试下载保存</span>
+                        </button>
+                      </div>
+                      {uploadedFileName && (
+                        <div className="text-[11px] text-emerald-700 truncate">
+                          最近选取：{uploadedFileName}
+                        </div>
+                      )}
                     </div>
 
                     {/* Interactive Test Trigger for Ad Popup Layer */}
@@ -1033,7 +1077,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                               rows={3}
                               value={nodeInputText}
                               onChange={(e) => setNodeInputText(e.target.value)}
-                              placeholder="粘贴 vless:// / vmess:// / trojan:// / ss:// / hysteria2:// 节点链接或机场订阅 URL（支持多行批量导入）"
+                              placeholder="粘贴真实有效的 vless:// / vmess:// / trojan:// / ss:// 节点链接或机场订阅 URL（支持多行，无效格式会被直接拒绝）"
                               className="w-full p-2.5 rounded-xl border border-slate-200 bg-slate-50 text-[12px] font-mono text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white resize-none"
                             />
                             {nodeImportFeedback && (

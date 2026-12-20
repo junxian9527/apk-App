@@ -35,6 +35,10 @@ function loadInitialConfig(): WorkspaceConfig {
             ...DEFAULT_WORKSPACE_CONFIG.contact,
             ...(parsed.contact || {}),
           },
+          signing: {
+            ...DEFAULT_WORKSPACE_CONFIG.signing,
+            ...(parsed.signing || {}),
+          },
           licenseHistory: Array.isArray(parsed.licenseHistory) ? parsed.licenseHistory : [],
         };
       }
@@ -297,7 +301,27 @@ export default function App() {
                 <PackagingExportPanel
                   config={config}
                   onUpdateConfig={setConfig}
-                  onImportWorkspaceJson={(imported) => setConfig(imported)}
+                  onImportWorkspaceJson={(imported) =>
+                    setConfig({
+                      ...DEFAULT_WORKSPACE_CONFIG,
+                      ...imported,
+                      security: {
+                        ...DEFAULT_WORKSPACE_CONFIG.security,
+                        ...(imported.security || {}),
+                      },
+                      contact: {
+                        ...DEFAULT_WORKSPACE_CONFIG.contact,
+                        ...(imported.contact || {}),
+                      },
+                      signing: {
+                        ...DEFAULT_WORKSPACE_CONFIG.signing,
+                        ...(imported.signing || {}),
+                      },
+                      licenseHistory: Array.isArray(imported.licenseHistory)
+                        ? imported.licenseHistory
+                        : [],
+                    })
+                  }
                 />
               )}
             </section>

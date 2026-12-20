@@ -4,14 +4,17 @@ import {
   Code2,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileArchive,
   FileJson,
+  KeyRound,
   Lock,
   ShieldCheck,
   Terminal,
   Upload,
 } from 'lucide-react';
-import { SecurityPolicy, WorkspaceConfig } from '../types/app';
+import { ApkSigningConfig, SecurityPolicy, WorkspaceConfig } from '../types/app';
 import {
   EncryptedConfigEnvelope,
   encryptWorkspaceConfig,
@@ -89,6 +92,25 @@ export const PackagingExportPanel: React.FC<PackagingExportPanelProps> = ({
   const [exportingZip, setExportingZip] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgressInfo | null>(null);
   const [exportSuccessText, setExportSuccessText] = useState<string | null>(null);
+  const [showSignPwd, setShowSignPwd] = useState(false);
+
+  const signing: ApkSigningConfig = config.signing || {
+    autoSignEnabled: true,
+    keystorePath: 'D:/AndroidKey/xinglian-release.jks',
+    storePassword: 'XingLian2026!',
+    keyAlias: 'xinglian_release',
+    keyPassword: 'XingLian2026!',
+  };
+
+  const updateSigning = (patch: Partial<ApkSigningConfig>) => {
+    onUpdateConfig((prev) => ({
+      ...prev,
+      signing: {
+        ...(prev.signing || signing),
+        ...patch,
+      },
+    }));
+  };
 
   const importFileRef = useRef<HTMLInputElement>(null);
 
@@ -129,7 +151,7 @@ export const PackagingExportPanel: React.FC<PackagingExportPanelProps> = ({
       a.click();
       URL.revokeObjectURL(url);
       setExportSuccessText(
-        `已导出完整工程包 ${result.filename}（含 ${config.sites.length} 个加密网站与 ${result.mediaCount} 张本地图片素材），解压后用 Android Studio 打开即可直接打包 APK。`
+        `已导出完整工程包 ${result.filename}（含自动签名配置 keystore.properties 与 3 个一键脚本）。解压后按 1 → 2(仅首次) → 3 顺序双击 .bat 即可直接产出已签名的 app-release.apk，彻底告别 unsigned！`
       );
     } catch (err) {
       setExportSuccessText(
@@ -210,7 +232,7 @@ export const PackagingExportPanel: React.FC<PackagingExportPanelProps> = ({
               打包「{config.appName}」完整安卓工程压缩包 (.zip)
             </h3>
             <p className="text-[13px] text-slate-300 leading-relaxed">
-              自动打包：Gradle 构建脚本、5 栏完整 Jetpack Compose 界面、点封面弹激活码逻辑、左上返回/右上逐层退出防广告 WebView、AES-256 加密 <code className="text-white">config.dat</code>、全部封面图/教程图/客服二维码，以及《小白打包教程.txt》。
+              自动打包：真实 Xray 应用内代理内核接入（支持 <code className="text-white">vless/vmess/trojan/ss</code> 严格校验与真实测通）、网页图片上传与下载保存相册、5 栏 Jetpack Compose 界面、点封面弹激活码、左上返回/右上逐层退出防广告 WebView、AES-256 加密 <code className="text-white">config.dat</code> 及一键下载内核脚本。
             </p>
           </div>
         </div>
@@ -307,50 +329,163 @@ export const PackagingExportPanel: React.FC<PackagingExportPanelProps> = ({
         )}
       </div>
 
-      {/* Beginner 3-Step Local Deployment & APK Packaging Guide */}
+      {/* Beginner 3-Step One-Click Auto-Sign & Build APK Guide */}
       <div className="bg-white rounded-2xl border border-slate-200/80 p-5 space-y-4">
         <div className="flex items-center gap-2 text-[14.5px] font-semibold text-slate-900">
           <Terminal className="w-4 h-4 text-blue-700" />
-          <span>小白本地部署本系统 & 一键出 APK 流程</span>
+          <span>傻瓜式 3 步双击出已签名 APK（彻底告别 unsigned 与路径报错）</span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-[12.5px]">
           <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3.5 space-y-1.5">
-            <div className="font-semibold text-slate-900">01. 本地运行本管理系统</div>
+            <div className="font-semibold text-slate-900">01. 解压并下代理内核</div>
             <p className="text-slate-600 leading-relaxed">
-              下载本网页源码到电脑，安装免费软件 <strong>Node.js (LTS)</strong>，在源码目录打开终端运行：
+              解压 <code className="text-slate-800">.zip</code> 到<strong>纯英文目录</strong>（如 <code className="text-slate-800">D:\AppBuild\vault</code>），开启梯子后双击：
             </p>
-            <code className="block bg-slate-900 text-slate-100 rounded-lg px-2.5 py-1.5 font-mono text-[11px]">
-              npm install && npm run dev
-            </code>
-            <p className="text-slate-500">
-              浏览器打开本地地址即可永久离线改网站、换图和给客户发激活码。
-            </p>
-          </div>
-
-          <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3.5 space-y-1.5">
-            <div className="font-semibold text-slate-900">02. 一键导出并解压</div>
-            <p className="text-slate-600 leading-relaxed">
-              每次改完内容后，点上方蓝色按钮下载完整 <code className="text-slate-800">.zip</code>，解压到<strong>纯英文路径</strong>（例如 <code className="text-slate-800">D:\AppBuild\vault</code>）。
-            </p>
-            <p className="text-slate-500">
-              如要让 App 内置 sing-box 代理内核，把下载好的 <code className="text-slate-800">libbox.aar</code> 放进解压后的 <code className="text-slate-800">app/libs/</code> 即可。
-            </p>
-          </div>
-
-          <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3.5 space-y-1.5">
-            <div className="font-semibold text-slate-900">03. Android Studio 出包</div>
-            <p className="text-slate-600 leading-relaxed">
-              用 <strong>Android Studio</strong> 点 <strong>Open</strong> 打开解压文件夹，等右下角同步完成，然后点顶部菜单：
-            </p>
-            <div className="font-mono text-[11px] bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-800">
-              Build → Generate Signed APK
+            <div className="font-mono text-[11px] bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-blue-700 font-semibold">
+              1-双击自动下载代理内核(libv2ray.aar).bat
             </div>
             <p className="text-slate-500">
-              选 release 即可生成发给客户的成品 <code className="text-slate-800">app-release.apk</code>。
+              自动把官方 Xray 真代理内核下载到 <code className="text-slate-800">app/libs/</code>。
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3.5 space-y-1.5">
+            <div className="font-semibold text-slate-900">02. 生成固定签名密钥（仅首次）</div>
+            <p className="text-slate-600 leading-relaxed">
+              在下方填好你固定的 <code className="text-slate-800">.jks</code> 路径与密码；首次使用直接双击：
+            </p>
+            <div className="font-mono text-[11px] bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-800 font-semibold">
+              2-双击生成固定签名密钥(只需运行一次).bat
+            </div>
+            <p className="text-slate-500">
+              密钥永久存在固定路径（默认 <code className="text-slate-800">D:/AndroidKey/</code>），以后每次改内容重新导出都无需再生成。
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3.5 space-y-1.5">
+            <div className="font-semibold text-slate-900">03. 双击一键出正式签名包</div>
+            <p className="text-slate-600 leading-relaxed">
+              无需手动切变体、无需点向导，直接双击：
+            </p>
+            <div className="font-mono text-[11px] bg-slate-900 text-emerald-300 rounded-lg px-2.5 py-1.5 font-semibold">
+              3-双击一键打包正式签名APK.bat
+            </div>
+            <p className="text-slate-500">
+              自动编译并把可安装成品 <code className="text-slate-800">成品-已签名-app-release.apk</code> 弹出给你（或在 Android Studio 切 release 变体点 Build APK）。
             </p>
           </div>
         </div>
+      </div>
+
+      {/* Automatic APK Signing Config (reads keystore.properties, never hardcoded in build.gradle.kts) */}
+      <div className="bg-white rounded-2xl border border-slate-200/80 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-blue-700" />
+            <div>
+              <div className="text-[14.5px] font-semibold text-slate-900">
+                APK 自动签名配置（独立写入 keystore.properties，不硬编码进 Gradle）
+              </div>
+              <div className="text-[12px] text-slate-500 mt-0.5">
+                导出时已自动在 <code className="text-slate-700">buildTypes.release</code> 绑定 <code className="text-slate-700">signingConfig</code> 并兼容正反斜杠与隐藏后缀，根治 unsigned 与 Keystore not found。
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => updateSigning({ autoSignEnabled: !signing.autoSignEnabled })}
+            className={`w-11 h-6 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+              signing.autoSignEnabled ? 'bg-blue-700 justify-end' : 'bg-slate-300 justify-start'
+            }`}
+            aria-label="开启自动签名配置"
+          >
+            <span className="w-5 h-5 rounded-full bg-white shadow-sm block" />
+          </button>
+        </div>
+
+        {signing.autoSignEnabled && (
+          <div className="space-y-3.5 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="sm:col-span-2">
+                <label className="block text-[12px] font-medium text-slate-600 mb-1">
+                  固定签名密钥文件路径 (.jks) — 建议填电脑固定纯英文路径，以后重新导出不用反复复制密钥
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={signing.keystorePath}
+                    onChange={(e) => updateSigning({ keystorePath: e.target.value })}
+                    placeholder="例如 D:/AndroidKey/xinglian-release.jks 或 keystore/release.jks"
+                    className="flex-1 h-10 px-3 rounded-xl border border-slate-300 font-mono text-[12.5px] text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSigning({ keystorePath: 'D:/AndroidKey/xinglian-release.jks' })
+                    }
+                    className="h-10 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-[12px] text-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    固定 D 盘路径
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateSigning({ keystorePath: 'keystore/release.jks' })}
+                    className="h-10 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-[12px] text-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    随工程目录
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-medium text-slate-600 mb-1">
+                  密钥别名 (keyAlias)
+                </label>
+                <input
+                  type="text"
+                  value={signing.keyAlias}
+                  onChange={(e) => updateSigning({ keyAlias: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-300 font-mono text-[12.5px] text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[12px] font-medium text-slate-600">
+                    密钥库密码 (storePassword)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowSignPwd((v) => !v)}
+                    className="text-[11.5px] text-blue-700 hover:text-blue-800 flex items-center gap-1"
+                  >
+                    {showSignPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    <span>{showSignPwd ? '隐藏密码' : '显示密码'}</span>
+                  </button>
+                </div>
+                <input
+                  type={showSignPwd ? 'text' : 'password'}
+                  value={signing.storePassword}
+                  onChange={(e) =>
+                    updateSigning({
+                      storePassword: e.target.value,
+                      keyPassword: e.target.value,
+                    })
+                  }
+                  className="w-full h-10 px-3 rounded-xl border border-slate-300 font-mono text-[12.5px] text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-[12px] text-slate-600 leading-relaxed">
+              <strong className="text-slate-900">已有旧 .jks 密钥？</strong>
+              直接把你原来的路径、别名和密码填进上面 3 格即可，以后导出会自动对接你的旧密钥（客户手机可直接覆盖升级）。
+              如果还没有密钥，保持默认不动，导出后双击 <code className="text-slate-800">2-双击生成固定签名密钥(只需运行一次).bat</code> 即可自动创建！导出包内的 <code className="text-slate-800">.gitignore</code> 已自动屏蔽 <code className="text-slate-800">keystore.properties</code> 和 <code className="text-slate-800">*.jks</code>，防止密码泄露。
+            </div>
+          </div>
+        )}
       </div>
 
       {/* App Identity & Keys */}

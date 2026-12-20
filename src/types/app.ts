@@ -90,6 +90,14 @@ export interface ContactSupportConfig {
   qrImage?: string;
 }
 
+export interface ApkSigningConfig {
+  autoSignEnabled: boolean;
+  keystorePath: string; // Supports fixed absolute path (e.g. D:/AndroidKey/release.jks) or relative path (keystore/release.jks)
+  storePassword: string;
+  keyAlias: string;
+  keyPassword: string;
+}
+
 export interface WorkspaceConfig {
   appName: string;
   packageId: string;
@@ -99,5 +107,6 @@ export interface WorkspaceConfig {
   sites: SiteEntry[];
   security: SecurityPolicy;
   contact: ContactSupportConfig;
+  signing: ApkSigningConfig;
   licenseHistory: LicenseIssueRecord[];
 }
