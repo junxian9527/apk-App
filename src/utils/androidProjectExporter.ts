@@ -762,6 +762,7 @@ if (Test-Path $signedApk) {
 
     <application
         android:allowBackup="false"
+        android:largeHeap="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher"
@@ -1032,12 +1033,16 @@ object OfflineLicenseVerifier {
     private const val PREF_NAME = "vault_offline_license_store"
     private const val BASE32_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
     private const val EPOCH_BASE_DAYS = 20089L // 2025-01-01
+    private const val MINUTE_DURATION_OFFSET = 65000 // 65001..65535 -> 1..535 minutes (e.g. 65010 = 10 min)
     private const val SIGN_SECRET = "${escapeKotlinString(config.masterSignSecret)}"
 
     data class VerificationResult(
         val valid: Boolean,
         val unlockedMask: Int = 0,
         val expiryTimestampMs: Long = 0L,
+        val isUniversal: Boolean = false,
+        val isShortTrial: Boolean = false,
+        val durationLabel: String = "",
         val message: String = ""
     )
 
@@ -1082,19 +1087,47 @@ object OfflineLicenseVerifier {
         return result
     }
 
+    fun getCategoryExpiryMs(context: Context, catId: String): Long {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val unlocked = prefs.getBoolean("unlock_$catId", false)
+        if (!unlocked) return -1L
+        val expiry = prefs.getLong("expiry_$catId", 0L)
+        if (expiry != 0L && expiry <= System.currentTimeMillis()) return -1L
+        return expiry
+    }
+
     fun activateAndSave(context: Context, activationCode: String): VerificationResult {
+        val cleanCode = activationCode.uppercase().replace(Regex("[^A-Z0-9]"), "")
         val deviceCode = getDeviceSecurityCode(context)
-        val res = verify(activationCode, deviceCode)
+        val res = verify(cleanCode, deviceCode)
         if (!res.valid) return res
 
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val usedTrials = HashSet(prefs.getStringSet("used_trial_codes", emptySet()) ?: emptySet())
+        if (res.isShortTrial && usedTrials.contains(cleanCode)) {
+            return VerificationResult(false, message = "该体验密钥已在本机使用过，无法重复体验")
+        }
+
+        val now = System.currentTimeMillis()
         val editor = prefs.edit()
         val mapping = listOf("cat_1" to 1, "cat_2" to 2, "cat_3" to 4, "cat_4" to 8)
         for ((catId, bit) in mapping) {
             if ((res.unlockedMask and bit) != 0) {
+                val alreadyUnlocked = prefs.getBoolean("unlock_$catId", false)
+                val existingExpiry = prefs.getLong("expiry_$catId", 0L)
+                val keepExisting = alreadyUnlocked && (
+                    existingExpiry == 0L ||
+                        (existingExpiry > now && res.expiryTimestampMs != 0L && existingExpiry > res.expiryTimestampMs)
+                    )
                 editor.putBoolean("unlock_$catId", true)
-                editor.putLong("expiry_$catId", res.expiryTimestampMs)
+                if (!keepExisting) {
+                    editor.putLong("expiry_$catId", res.expiryTimestampMs)
+                }
             }
+        }
+        if (res.isShortTrial) {
+            usedTrials.add(cleanCode)
+            editor.putStringSet("used_trial_codes", usedTrials)
         }
         editor.apply()
         return res
@@ -1103,46 +1136,89 @@ object OfflineLicenseVerifier {
     fun verify(activationCode: String, deviceCode: String): VerificationResult {
         val clean = activationCode.uppercase().replace(Regex("[^A-Z0-9]"), "")
         if (clean.length != 16) {
-            return VerificationResult(false, message = "激活码长度不正确，应为 16 位")
+            return VerificationResult(false, message = "密钥长度不正确，应为 16 位字符")
         }
         val raw = base32ToBytes(clean)
-            ?: return VerificationResult(false, message = "激活码包含无效字符")
+            ?: return VerificationResult(false, message = "密钥包含无效字符，请检查后重试")
         if (raw.size < 10) {
-            return VerificationResult(false, message = "激活码格式损坏")
+            return VerificationResult(false, message = "密钥格式损坏")
         }
 
         val payload = raw.copyOfRange(0, 5)
         val providedMac = raw.copyOfRange(5, 10)
         val version = (payload[0].toInt() ushr 4) and 0x0F
         val bitmask = payload[0].toInt() and 0x0F
-        if (version != 1 || bitmask == 0) {
-            return VerificationResult(false, message = "激活码版本不匹配")
+        if ((version != 1 && version != 2) || bitmask == 0) {
+            return VerificationResult(false, message = "密钥协议版本不匹配或无有效权限")
         }
 
-        val cleanDevice = deviceCode.uppercase().replace(Regex("[^A-Z0-9]"), "")
+        val isUniversal = version == 2
+        val signPrefix = if (isUniversal) {
+            "UNIVERSAL_KEY_V2|"
+        } else {
+            val cleanDevice = deviceCode.uppercase().replace(Regex("[^A-Z0-9]"), "")
+            "$cleanDevice|"
+        }
+
         val mac = Mac.getInstance("HmacSHA256").apply {
             init(SecretKeySpec(SIGN_SECRET.toByteArray(Charsets.UTF_8), "HmacSHA256"))
         }
-        mac.update("$cleanDevice|".toByteArray(Charsets.UTF_8))
+        mac.update(signPrefix.toByteArray(Charsets.UTF_8))
         val expectedMac = mac.doFinal(payload).copyOfRange(0, 5)
 
         if (!MessageDigest.isEqual(providedMac, expectedMac)) {
-            return VerificationResult(false, message = "校验失败：激活码与本机设备安全码不匹配")
+            val errMsg = if (isUniversal) {
+                "密钥校验失败：无效或已损坏的授权密钥"
+            } else {
+                "校验失败：该一机一码密钥与本机设备安全码不匹配"
+            }
+            return VerificationResult(false, message = errMsg)
         }
 
-        val issueDay = ((payload[1].toInt() and 0xFF) shl 8) or (payload[2].toInt() and 0xFF)
-        val expiryDays = ((payload[3].toInt() and 0xFF) shl 8) or (payload[4].toInt() and 0xFF)
-        val today = (System.currentTimeMillis() / 86400000L) - EPOCH_BASE_DAYS
-        if (expiryDays > 0 && today > issueDay + expiryDays) {
-            return VerificationResult(false, message = "激活码已超过有效期")
+        val durationCode = ((payload[3].toInt() and 0xFF) shl 8) or (payload[4].toInt() and 0xFF)
+        val now = System.currentTimeMillis()
+
+        val expiryMs: Long
+        val isShortTrial: Boolean
+        val label: String
+
+        if (durationCode > MINUTE_DURATION_OFFSET) {
+            val mins = durationCode - MINUTE_DURATION_OFFSET
+            expiryMs = now + mins * 60_000L
+            isShortTrial = true
+            label = "\${mins}分钟体验"
+        } else if (durationCode == 0) {
+            expiryMs = 0L
+            isShortTrial = false
+            label = "永久有效"
+        } else {
+            isShortTrial = false
+            label = when (durationCode) {
+                30 -> "1个月"
+                90 -> "1季度"
+                365 -> "1年"
+                else -> "\${durationCode}天"
+            }
+            if (isUniversal) {
+                expiryMs = now + durationCode * 86_400_000L
+            } else {
+                val issueDay = ((payload[1].toInt() and 0xFF) shl 8) or (payload[2].toInt() and 0xFF)
+                val today = (now / 86_400_000L) - EPOCH_BASE_DAYS
+                if (today > issueDay + durationCode) {
+                    return VerificationResult(false, message = "该激活码已超过有效期，请联系管理员续期")
+                }
+                expiryMs = (EPOCH_BASE_DAYS + issueDay + durationCode) * 86_400_000L
+            }
         }
 
-        val expiryMs = if (expiryDays == 0) 0L else (EPOCH_BASE_DAYS + issueDay + expiryDays) * 86400000L
         return VerificationResult(
             valid = true,
             unlockedMask = bitmask,
             expiryTimestampMs = expiryMs,
-            message = "离线激活成功"
+            isUniversal = isUniversal,
+            isShortTrial = isShortTrial,
+            durationLabel = label,
+            message = "离线激活成功（$label）"
         )
     }
 
@@ -1624,8 +1700,11 @@ import java.lang.reflect.Proxy as JavaReflectProxy
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 
 data class ImportedProxyNode(
@@ -1634,7 +1713,9 @@ data class ImportedProxyNode(
     val protocol: String,
     val server: String,
     val port: Int,
-    val rawUri: String
+    val rawUri: String,
+    val regionLabel: String = "",
+    val latencyMs: Int = -1
 )
 
 data class ProxyConnectResult(
@@ -1652,13 +1733,14 @@ data class ProxyImportResult(
 /**
  * 方式二：真实应用内独立代理引擎（绝不假连接！）
  * - 支持加载 app/libs/libv2ray.aar (AndroidLibXrayLite / Xray-core)，监听本地 127.0.0.1:10809
- * - 也支持直接导入标准 http:// 或 socks5:// 代理地址
- * - 点击连接时必须经过真实境外 204 握手测试，测通才返回「已连接 + 真实延迟」，无效节点或未放内核直接报错！
+ * - 支持并发批量测速（TCP 真实握手延迟 + 国家/地区识别 + 自动按低延迟排序）
+ * - 支持对当前已连通道执行真实境外 204 连通性测试，绝不断开现有连接
  */
 object InAppProxyManager {
 
     private const val PREF_NAME = "vault_proxy_nodes_store"
     private val worker = Executors.newSingleThreadExecutor()
+    private val pingPool = Executors.newFixedThreadPool(6)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -1690,6 +1772,30 @@ object InAppProxyManager {
         }
     }
 
+    fun detectRegionLabel(name: String, server: String): String {
+        val text = "$name $server".uppercase()
+        return when {
+            text.contains("香港") || text.contains("HONG") || text.contains("HK") || text.contains("🇭🇰") -> "🇭🇰 中国香港"
+            text.contains("台湾") || text.contains("TAIPEI") || text.contains("TAIWAN") || text.contains("TW") || text.contains("🇹🇼") -> "🇹🇼 中国台湾"
+            text.contains("日本") || text.contains("TOKYO") || text.contains("OSAKA") || text.contains("JAPAN") || text.contains("JP") || text.contains("🇯🇵") -> "🇯🇵 日本"
+            text.contains("新加坡") || text.contains("SINGAPORE") || text.contains("SG") || text.contains("🇸🇬") -> "🇸🇬 新加坡"
+            text.contains("韩国") || text.contains("SEOUL") || text.contains("KOREA") || text.contains("KR") || text.contains("🇰🇷") -> "🇰🇷 韩国"
+            text.contains("美国") || text.contains("USA") || text.contains("LOS") || text.contains("SAN") || text.contains("SEATTLE") || text.contains("NEWYORK") || text.contains("SILICON") || text.contains("US") || text.contains("🇺🇸") -> "🇺🇸 美国"
+            text.contains("英国") || text.contains("LONDON") || text.contains("UK") || text.contains("GB") || text.contains("🇬🇧") -> "🇬🇧 英国"
+            text.contains("德国") || text.contains("FRANKFURT") || text.contains("GERMANY") || text.contains("DE") || text.contains("🇩🇪") -> "🇩🇪 德国"
+            text.contains("法国") || text.contains("PARIS") || text.contains("FRANCE") || text.contains("FR") || text.contains("🇫🇷") -> "🇫🇷 法国"
+            text.contains("荷兰") || text.contains("AMSTERDAM") || text.contains("NL") || text.contains("🇳🇱") -> "🇳🇱 荷兰"
+            text.contains("加拿大") || text.contains("CANADA") || text.contains("TORONTO") || text.contains("CA") || text.contains("🇨🇦") -> "🇨🇦 加拿大"
+            text.contains("澳洲") || text.contains("澳大利亚") || text.contains("SYDNEY") || text.contains("AU") || text.contains("🇦🇺") -> "🇦🇺 澳大利亚"
+            text.contains("印度") || text.contains("INDIA") || text.contains("MUMBAI") || text.contains("🇮🇳") -> "🇮🇳 印度"
+            text.contains("土耳其") || text.contains("TURKEY") || text.contains("TR") || text.contains("🇹🇷") -> "🇹🇷 土耳其"
+            text.contains("马来西亚") || text.contains("MALAYSIA") || text.contains("MY") || text.contains("🇲🇾") -> "🇲🇾 马来西亚"
+            text.contains("菲律宾") || text.contains("PHILIPPINES") || text.contains("PH") || text.contains("🇵🇭") -> "🇵🇭 菲律宾"
+            text.contains("泰国") || text.contains("THAILAND") || text.contains("TH") || text.contains("🇹🇭") -> "🇹🇭 泰国"
+            else -> "🌐 海外节点"
+        }
+    }
+
     fun getActiveJavaProxy(): Proxy {
         if (!isConnected) return Proxy.NO_PROXY
         val type = if (activeProxyScheme.equals("socks5", true)) Proxy.Type.SOCKS else Proxy.Type.HTTP
@@ -1703,14 +1809,19 @@ object InAppProxyManager {
         val list = ArrayList<ImportedProxyNode>()
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
+            val name = o.getString("name")
+            val server = o.optString("server", "")
+            val savedRegion = o.optString("regionLabel", "")
             list.add(
                 ImportedProxyNode(
                     id = o.getString("id"),
-                    name = o.getString("name"),
+                    name = name,
                     protocol = o.getString("protocol"),
-                    server = o.optString("server", ""),
+                    server = server,
                     port = o.optInt("port", 443),
-                    rawUri = o.getString("rawUri")
+                    rawUri = o.getString("rawUri"),
+                    regionLabel = if (savedRegion.isNotBlank()) savedRegion else detectRegionLabel(name, server),
+                    latencyMs = o.optInt("latencyMs", -1)
                 )
             )
         }
@@ -1788,7 +1899,9 @@ object InAppProxyManager {
                             protocol = meta.protocol,
                             server = meta.server,
                             port = meta.port,
-                            rawUri = meta.rawUri
+                            rawUri = meta.rawUri,
+                            regionLabel = detectRegionLabel(meta.name, meta.server),
+                            latencyMs = -1
                         )
                     )
                 } catch (e: Exception) {
@@ -1822,6 +1935,104 @@ object InAppProxyManager {
         }
     }
 
+    /**
+     * Real concurrent connectivity & latency test for ALL imported nodes (does NOT interrupt active tunnel!).
+     * - Measures real TCP handshake latency (ms) to each node's server:port (3.5s timeout -> 0 = 超时).
+     * - If currently connected, also runs a real HTTPS 204 probe through the active proxy tunnel.
+     * - Sorts reachable nodes from lowest latency to highest so the user immediately sees the fastest country!
+     */
+    fun testAllNodesLatencyAsync(
+        context: Context,
+        onDone: (List<ImportedProxyNode>, Int, String) -> Unit
+    ) {
+        val nodes = loadNodes(context)
+        if (nodes.isEmpty()) {
+            mainHandler.post {
+                onDone(emptyList(), -1, "请先导入节点后再进行连通性测试")
+            }
+            return
+        }
+
+        pingPool.execute {
+            val activeId = getActiveNodeId(context)
+            val resultsMap = ConcurrentHashMap<String, Int>()
+            val latch = CountDownLatch(nodes.size)
+
+            for (node in nodes) {
+                pingPool.execute {
+                    val ms = measureTcpLatency(node.server, node.port)
+                    resultsMap[node.id] = ms
+                    latch.countDown()
+                }
+            }
+
+            var activeTunnelMs = -1
+            if (isConnected) {
+                activeTunnelMs = probeProxyConnectivity(activeProxyHost, activeProxyPort, activeProxyScheme)
+                if (activeTunnelMs > 0) {
+                    lastLatencyMs = activeTunnelMs
+                }
+            }
+
+            try {
+                latch.await()
+            } catch (_: InterruptedException) {
+            }
+
+            val updated = nodes.map { n ->
+                val measured = if (isConnected && n.id == activeId && activeTunnelMs > 0) {
+                    activeTunnelMs
+                } else {
+                    resultsMap[n.id] ?: 0
+                }
+                n.copy(
+                    regionLabel = n.regionLabel.ifBlank { detectRegionLabel(n.name, n.server) },
+                    latencyMs = measured
+                )
+            }.sortedWith(
+                compareBy<ImportedProxyNode> { if (it.latencyMs > 0) 0 else 1 }
+                    .thenBy { if (it.latencyMs > 0) it.latencyMs else Int.MAX_VALUE }
+            )
+
+            saveNodes(context, updated)
+
+            val reachable = updated.filter { it.latencyMs > 0 }
+            val fastest = reachable.firstOrNull()
+            val tunnelInfo = if (isConnected) {
+                if (activeTunnelMs > 0) " · 当前已连通道实测 \${activeTunnelMs}ms"
+                else " · 警告：当前已连通道海外握手超时"
+            } else {
+                ""
+            }
+            val summary = if (fastest != null) {
+                "测速完成：\${reachable.size}/\${updated.size} 个节点可用，最快 \${fastest.regionLabel} (\${fastest.latencyMs}ms)$tunnelInfo"
+            } else {
+                "测速完成：全部 \${updated.size} 个节点均超时不可达，请检查节点或本机网络"
+            }
+
+            mainHandler.post {
+                onDone(updated, activeTunnelMs, summary)
+            }
+        }
+    }
+
+    private fun measureTcpLatency(host: String, port: Int): Int {
+        if (host.isBlank() || port !in 1..65535) return 0
+        val socket = Socket()
+        return try {
+            val start = System.currentTimeMillis()
+            socket.connect(InetSocketAddress(host, port), 3500)
+            (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
+        } catch (_: Throwable) {
+            0
+        } finally {
+            try {
+                socket.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun saveNodes(context: Context, nodes: List<ImportedProxyNode>) {
         val arr = JSONArray()
         for (n in nodes) {
@@ -1833,6 +2044,8 @@ object InAppProxyManager {
                     put("server", n.server)
                     put("port", n.port)
                     put("rawUri", n.rawUri)
+                    put("regionLabel", n.regionLabel)
+                    put("latencyMs", n.latencyMs)
                 }
             )
         }
@@ -2146,6 +2359,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
 import android.text.TextUtils
@@ -2155,6 +2370,7 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -2178,11 +2394,11 @@ import java.util.ArrayDeque
 import java.util.concurrent.Executors
 
 /**
- * 原生无地址栏安全容器（支持多窗口叠层 + 图片/文件上传 + 图片/文件下载保存相册）
+ * 原生无地址栏安全容器（广告弹窗自动静默关闭 + 渲染崩溃隔离保护 VPN + 体验到期自动退出 + 图片上传下载）
  * - 左上角「‹ 返回」：返回当前页上一页；若已是首页则关闭本层
- * - 右上角「退出」：直接关闭当前最顶层页面（含广告弹窗层），连点逐层退回封面页
- * - 上传支持：完整实现 onShowFileChooser，点击网站上传按钮直接呼出系统相册/文件选择器（支持单选与多选）
- * - 下载支持：完整支持 https://、data:image/...、blob:... 图片与文件下载，自动走应用内代理并保存到手机相册/下载目录
+ * - 右上角「退出」：直接关闭当前最顶层页面，连点逐层退回封面页
+ * - 广告防踢保护：外链广告新窗口直接自动拦截销毁，绝不影响父网页操作，绝不断开应用内代理！
+ * - 渲染崩溃隔离：实现 onRenderProcessGone 返回 true，广告页面内存溢出绝不会拖垮整个 App 和 VPN 通道！
  */
 class SecureWebViewActivity : AppCompatActivity() {
 
@@ -2190,6 +2406,11 @@ class SecureWebViewActivity : AppCompatActivity() {
     private lateinit var titleView: TextView
     private val webViewStack = ArrayDeque<WebView>()
     private var rootSiteTitle: String = "${escapeKotlinString(appLabel)}"
+    private var rootSiteUrl: String = ""
+    private var rootSiteBaseDomain: String = ""
+    private var licenseExpireAtMs: Long = 0L
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var expiryRunnable: Runnable? = null
     private val downloadExecutor = Executors.newSingleThreadExecutor()
 
     // File / Image upload callback for WebChromeClient.onShowFileChooser
@@ -2223,6 +2444,28 @@ ${flagSecureBlock}
         val targetUrl = intent.getStringExtra("EXTRA_TARGET_URL") ?: run {
             finish()
             return
+        }
+        rootSiteUrl = targetUrl
+        rootSiteBaseDomain = extractBaseDomain(targetUrl)
+        licenseExpireAtMs = intent.getLongExtra("EXTRA_EXPIRE_AT_MS", 0L)
+
+        if (licenseExpireAtMs > 0L) {
+            val remainMs = licenseExpireAtMs - System.currentTimeMillis()
+            if (remainMs <= 0L) {
+                Toast.makeText(this, "当前体验授权已到期，请联系管理员续期", Toast.LENGTH_LONG).show()
+                finish()
+                return
+            }
+            if (remainMs <= 24L * 3600_000L) {
+                val r = Runnable {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, "体验时长已到期，已自动退出网页", Toast.LENGTH_LONG).show()
+                        finish()
+                    }
+                }
+                expiryRunnable = r
+                uiHandler.postDelayed(r, remainMs)
+            }
         }
 
         if (InAppProxyManager.isConnected) {
@@ -2311,6 +2554,56 @@ ${flagSecureBlock}
         primary.loadUrl(targetUrl)
     }
 
+    private fun extractBaseDomain(urlStr: String?): String {
+        if (urlStr.isNullOrBlank()) return ""
+        return try {
+            val host = Uri.parse(urlStr).host?.lowercase()?.removePrefix("www.") ?: return ""
+            val parts = host.split(".").filter { it.isNotBlank() }
+            if (parts.size <= 2) return host
+            val lastTwo = parts.takeLast(2).joinToString(".")
+            val compoundTlds = setOf("co.uk", "com.cn", "com.hk", "com.tw", "co.jp", "com.au", "com.sg")
+            if (compoundTlds.contains(lastTwo) && parts.size >= 3) {
+                parts.takeLast(3).joinToString(".")
+            } else {
+                lastTwo
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun isKnownAdHost(host: String): Boolean {
+        val h = host.lowercase()
+        val adKeywords = listOf(
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+            "popads.net", "popcash.net", "exoclick.com", "propellerads.",
+            "adsterra.", "juicyads.", "trafficjunky.", "hilltopads.",
+            "admaven.", "onclickalgo.", "clickadu.", "monetag.", "a-ads.com",
+            "taboola.com", "outbrain.com", "mgid.com", "adskeeper."
+        )
+        return adKeywords.any { h.contains(it) }
+    }
+
+    private fun isAllowedPopupUrl(urlStr: String?): Boolean {
+        if (urlStr.isNullOrBlank()) return false
+        val uri = try { Uri.parse(urlStr) } catch (_: Exception) { return false }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase() ?: return false
+        if (isKnownAdHost(host)) return false
+
+        val candidateBase = extractBaseDomain(urlStr)
+        if (rootSiteBaseDomain.isEmpty() || candidateBase == rootSiteBaseDomain) return true
+
+        // Allow essential OAuth login / CAPTCHA / checkout popups only
+        val trustedAuthHosts = listOf(
+            "accounts.google.com", "appleid.apple.com", "github.com",
+            "discord.com", "login.microsoftonline.com", "challenges.cloudflare.com",
+            "hcaptcha.com", "recaptcha.net", "checkout.stripe.com", "paypal.com"
+        )
+        return trustedAuthHosts.any { host == it || host.endsWith(".$it") }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun createHardenedWebView(): WebView {
         val webView = WebView(this)
@@ -2319,7 +2612,8 @@ ${flagSecureBlock}
             domStorageEnabled = true
             databaseEnabled = true
             setSupportMultipleWindows(true)
-            javaScriptCanOpenWindowsAutomatically = true
+            // 禁止网页脚本未经用户点击自动弹出新窗口（直接阻断后台自动弹广告）
+            javaScriptCanOpenWindowsAutomatically = false
             cacheMode = WebSettings.LOAD_DEFAULT
             // 允许读取相册 content:// URI 以支持网页上传图片，同时禁止 file:// 越权访问
             allowContentAccess = true
@@ -2389,16 +2683,92 @@ ${antiCopyBlock}
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                val popup = createHardenedWebView()
-                pushWebViewLayer(popup)
+                // 1) 非用户主动点击触发的广告弹窗：直接静音拦截，绝不影响原网页与 VPN！
+                if (!isUserGesture) {
+                    Toast.makeText(this@SecureWebViewActivity, "已拦截自动弹窗广告", Toast.LENGTH_SHORT).show()
+                    return false
+                }
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                transport.webView = popup
+
+                // 2) 使用不可见的轻量探测 WebView 先行捕获弹窗目标域名：
+                //    若跳往外站广告页 -> 直接销毁探测窗口，完全不覆盖、不打断父网页，也不影响代理！
+                //    若属于同站正常页面或登录授权页 -> 再安全压入叠层显示！
+                val probe = WebView(this@SecureWebViewActivity)
+                var resolved = false
+                val cleanupTimeout = Runnable {
+                    if (!resolved) {
+                        resolved = true
+                        try {
+                            probe.stopLoading()
+                            probe.destroy()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                uiHandler.postDelayed(cleanupTimeout, 4000L)
+
+                fun decidePopupUrl(popupUrl: String?) {
+                    if (resolved) return
+                    if (popupUrl.isNullOrBlank() || popupUrl == "about:blank") return
+                    resolved = true
+                    uiHandler.removeCallbacks(cleanupTimeout)
+                    try {
+                        probe.stopLoading()
+                        probe.destroy()
+                    } catch (_: Throwable) {
+                    }
+
+                    if (isAllowedPopupUrl(popupUrl)) {
+                        val popup = createHardenedWebView()
+                        pushWebViewLayer(popup)
+                        popup.loadUrl(popupUrl)
+                    } else {
+                        Toast.makeText(
+                            this@SecureWebViewActivity,
+                            "已自动关闭外部广告页，不影响当前浏览",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+
+                probe.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        v: WebView,
+                        request: WebResourceRequest
+                    ): Boolean {
+                        decidePopupUrl(request.url?.toString())
+                        return true
+                    }
+
+                    override fun onPageStarted(
+                        v: WebView,
+                        url: String?,
+                        favicon: android.graphics.Bitmap?
+                    ) {
+                        decidePopupUrl(url)
+                    }
+
+                    override fun onRenderProcessGone(
+                        v: WebView,
+                        detail: RenderProcessGoneDetail
+                    ): Boolean {
+                        resolved = true
+                        uiHandler.removeCallbacks(cleanupTimeout)
+                        try { v.destroy() } catch (_: Throwable) {}
+                        return true
+                    }
+                }
+
+                transport.webView = probe
                 resultMsg.sendToTarget()
                 return true
             }
 
             override fun onCloseWindow(window: WebView?) {
-                closeTopLayer()
+                // 仅允许关闭子弹窗层；绝不允许网页脚本关闭主页面或退回封面！
+                if (window != null && webViewStack.size > 1 && webViewStack.contains(window)) {
+                    removeSpecificLayer(window)
+                }
             }
         }
 
@@ -2407,10 +2777,56 @@ ${antiCopyBlock}
                 view: WebView,
                 request: WebResourceRequest
             ): Boolean {
-                val scheme = request.url.scheme?.lowercase()
-                if (scheme == "http" || scheme == "https") {
-                    view.loadUrl(request.url.toString())
+                val uri = request.url ?: return true
+                val scheme = uri.scheme?.lowercase() ?: return true
+                if (scheme != "http" && scheme != "https") {
+                    // 静默阻断广告唤起外部 App (intent://, market://, tbopen:// 等)
+                    return true
                 }
+                val host = uri.host?.lowercase() ?: ""
+                if (request.isForMainFrame && isKnownAdHost(host)) {
+                    Toast.makeText(
+                        this@SecureWebViewActivity,
+                        "已自动拦截广告页面跳转",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return true
+                }
+                if (request.isForMainFrame) {
+                    view.loadUrl(uri.toString())
+                    return true
+                }
+                return false
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail
+            ): Boolean {
+                // 关键修复：返回 true 防止渲染进程崩溃导致整个 App 进程被系统杀掉（从而断开 VPN 并退回首页）！
+                if (webViewStack.size > 1 && webViewStack.contains(view)) {
+                    removeSpecificLayer(view)
+                    Toast.makeText(
+                        this@SecureWebViewActivity,
+                        "已自动关闭异常广告层，代理保持连接",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return true
+                }
+
+                val resumeUrl = view.url?.takeIf { it.startsWith("http", true) } ?: rootSiteUrl
+                webViewStack.remove(view)
+                webContainer.removeView(view)
+                try { view.destroy() } catch (_: Throwable) {}
+
+                val recovered = createHardenedWebView()
+                pushWebViewLayer(recovered)
+                recovered.loadUrl(resumeUrl)
+                Toast.makeText(
+                    this@SecureWebViewActivity,
+                    "页面已自动防崩溃恢复，代理保持连接",
+                    Toast.LENGTH_SHORT
+                ).show()
                 return true
             }
 
@@ -2609,12 +3025,27 @@ ${antiCopyBlock}
         }
     }
 
+    private fun removeSpecificLayer(target: WebView) {
+        if (webViewStack.remove(target)) {
+            webContainer.removeView(target)
+            try {
+                target.stopLoading()
+                target.destroy()
+            } catch (_: Throwable) {
+            }
+            updateHeaderTitle()
+        }
+    }
+
     private fun closeTopLayer() {
         if (webViewStack.size > 1) {
             val top = webViewStack.pop()
             webContainer.removeView(top)
-            top.stopLoading()
-            top.destroy()
+            try {
+                top.stopLoading()
+                top.destroy()
+            } catch (_: Throwable) {
+            }
             updateHeaderTitle()
         } else {
             finish()
@@ -2630,12 +3061,14 @@ ${antiCopyBlock}
     }
 
     override fun onDestroy() {
+        expiryRunnable?.let { uiHandler.removeCallbacks(it) }
+        expiryRunnable = null
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
         while (webViewStack.isNotEmpty()) {
             val wv = webViewStack.pop()
             webContainer.removeView(wv)
-            wv.destroy()
+            try { wv.destroy() } catch (_: Throwable) {}
         }
         super.onDestroy()
     }
@@ -2746,22 +3179,44 @@ fun VaultAppRoot(config: VaultConfig) {
     var activeNodeId by remember { mutableStateOf(InAppProxyManager.getActiveNodeId(context)) }
     var isProxyConnected by remember { mutableStateOf(InAppProxyManager.isConnected) }
     var isProxyConnecting by remember { mutableStateOf(false) }
+    var isTestingNodes by remember { mutableStateOf(false) }
     var proxyLatencyMs by remember { mutableStateOf(InAppProxyManager.lastLatencyMs) }
     var proxyStatusNotice by remember { mutableStateOf<String?>(null) }
 
     var pendingActivationSite by remember { mutableStateOf<SiteModel?>(null) }
+    var showQuickActivateDialog by remember { mutableStateOf(false) }
     var activationInput by remember { mutableStateOf("") }
     var activationError by remember { mutableStateOf<String?>(null) }
+    var showDeviceCodeInDialog by remember { mutableStateOf(false) }
 
     var profileView by remember { mutableStateOf("home") }
     var selectedTutCatId by remember { mutableStateOf(config.categories.firstOrNull()?.id ?: "cat_1") }
     var selectedTutSite by remember { mutableStateOf<SiteModel?>(null) }
     var showQrDialog by remember { mutableStateOf(false) }
 
+    // Refresh unlock states periodically so 10-minute trials expire accurately
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(15_000L)
+            unlockedIds = OfflineLicenseVerifier.getUnlockedCategoryIds(context)
+        }
+    }
+
     fun launchSite(site: SiteModel) {
+        val freshUnlocked = OfflineLicenseVerifier.getUnlockedCategoryIds(context)
+        unlockedIds = freshUnlocked
+        if (!freshUnlocked.contains(site.categoryId)) {
+            activationInput = ""
+            activationError = null
+            showDeviceCodeInDialog = false
+            pendingActivationSite = site
+            return
+        }
+        val expireAtMs = OfflineLicenseVerifier.getCategoryExpiryMs(context, site.categoryId)
         val intent = Intent(context, SecureWebViewActivity::class.java).apply {
             putExtra("EXTRA_SITE_TITLE", site.title)
             putExtra("EXTRA_TARGET_URL", site.targetUrl)
+            putExtra("EXTRA_EXPIRE_AT_MS", expireAtMs)
         }
         context.startActivity(intent)
     }
@@ -2776,6 +3231,21 @@ fun VaultAppRoot(config: VaultConfig) {
             proxyLatencyMs = res.latencyMs
             proxyStatusNotice = res.message
             Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun runConnectivityTest() {
+        if (isTestingNodes) return
+        isTestingNodes = true
+        proxyStatusNotice = "正在并发测试所有节点与当前通道延迟..."
+        InAppProxyManager.testAllNodesLatencyAsync(context) { updatedNodes, activeMs, summary ->
+            isTestingNodes = false
+            proxyNodes = updatedNodes
+            if (activeMs > 0) {
+                proxyLatencyMs = activeMs
+            }
+            proxyStatusNotice = summary
+            Toast.makeText(context, summary, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -2858,13 +3328,7 @@ fun VaultAppRoot(config: VaultConfig) {
                                 site = site,
                                 index = idx,
                                 onClick = {
-                                    if (!unlockedIds.contains(site.categoryId)) {
-                                        activationInput = ""
-                                        activationError = null
-                                        pendingActivationSite = site
-                                    } else {
-                                        launchSite(site)
-                                    }
+                                    launchSite(site)
                                 }
                             )
                         }
@@ -2896,6 +3360,12 @@ fun VaultAppRoot(config: VaultConfig) {
                         },
                         onOpenNetwork = { profileView = "network" },
                         onOpenTutorials = { profileView = "tut_cats" },
+                        onOpenActivate = {
+                            activationInput = ""
+                            activationError = null
+                            showDeviceCodeInDialog = false
+                            showQuickActivateDialog = true
+                        },
                         onOpenQr = { showQrDialog = true }
                     )
 
@@ -2904,10 +3374,12 @@ fun VaultAppRoot(config: VaultConfig) {
                         activeNodeId = activeNodeId,
                         isConnected = isProxyConnected,
                         isConnecting = isProxyConnecting,
+                        isTestingNodes = isTestingNodes,
                         latencyMs = proxyLatencyMs,
                         hasXrayKernel = hasKernel,
                         statusNotice = proxyStatusNotice,
                         onBack = { profileView = "home" },
+                        onTestConnectivity = { runConnectivityTest() },
                         onImport = { raw ->
                             proxyStatusNotice = "正在校验节点链接..."
                             InAppProxyManager.importNodesAsync(context, raw) { res ->
@@ -2970,49 +3442,81 @@ fun VaultAppRoot(config: VaultConfig) {
         }
     }
 
-    pendingActivationSite?.let { site ->
-        val catName = config.categories.find { it.id == site.categoryId }?.fullName ?: "该板块"
+    if (pendingActivationSite != null || showQuickActivateDialog) {
+        val targetSite = pendingActivationSite
+        val catName = targetSite?.let { s -> config.categories.find { it.id == s.categoryId }?.fullName } ?: "软件板块"
         AlertDialog(
-            onDismissRequest = { pendingActivationSite = null },
-            title = { Text("激活「$catName」后进入", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            onDismissRequest = {
+                pendingActivationSite = null
+                showQuickActivateDialog = false
+            },
+            title = {
+                Text(
+                    if (targetSite != null) "输入密钥解锁「$catName」" else "输入授权密钥",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("目标网站：\${site.title}", fontSize = 13.sp, color = Color(0xFF475569))
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFFF1F5F9),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text("本机设备安全码", fontSize = 11.sp, color = Color(0xFF64748B))
-                                Text(
-                                    deviceCode,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp
-                                )
-                            }
-                            TextButton(onClick = { copyToClipboard(context, "设备安全码", deviceCode) }) {
-                                Text("复制")
-                            }
-                        }
+                    if (targetSite != null) {
+                        Text("目标网站：\${targetSite.title}", fontSize = 13.sp, color = Color(0xFF475569))
                     }
+                    Text(
+                        "直接输入管理员发给你的 16 位授权密钥即可解锁（支持 10 分钟体验 / 月卡 / 年卡 / 永久）。",
+                        fontSize = 12.sp,
+                        color = Color(0xFF64748B)
+                    )
 
                     OutlinedTextField(
                         value = activationInput,
                         onValueChange = { activationInput = it.uppercase() },
-                        label = { Text("输入 16 位离线激活码") },
+                        label = { Text("输入 16 位授权密钥") },
+                        placeholder = { Text("例如 XXXX-XXXX-XXXX-XXXX", fontSize = 12.sp) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
 
                     activationError?.let { err ->
                         Text(err, color = Color(0xFFDC2626), fontSize = 12.sp)
+                    }
+
+                    TextButton(
+                        onClick = { showDeviceCodeInDialog = !showDeviceCodeInDialog },
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text(
+                            if (showDeviceCodeInDialog) "收起本机设备码 ▴" else "需要一机一码？查看本机设备码 ▾",
+                            fontSize = 12.sp,
+                            color = Color(0xFF64748B)
+                        )
+                    }
+
+                    if (showDeviceCodeInDialog) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFF1F5F9),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text("本机设备码（仅一机一码需要）", fontSize = 10.5.sp, color = Color(0xFF64748B))
+                                    Text(
+                                        deviceCode,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
+                                    )
+                                }
+                                TextButton(onClick = { copyToClipboard(context, "设备安全码", deviceCode) }) {
+                                    Text("复制", fontSize = 12.sp)
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -3021,21 +3525,30 @@ fun VaultAppRoot(config: VaultConfig) {
                     val res = OfflineLicenseVerifier.activateAndSave(context, activationInput)
                     if (res.valid) {
                         unlockedIds = OfflineLicenseVerifier.getUnlockedCategoryIds(context)
-                        if (unlockedIds.contains(site.categoryId)) {
-                            pendingActivationSite = null
-                            launchSite(site)
+                        Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                        if (targetSite != null) {
+                            if (unlockedIds.contains(targetSite.categoryId)) {
+                                pendingActivationSite = null
+                                showQuickActivateDialog = false
+                                launchSite(targetSite)
+                            } else {
+                                activationError = "密钥已激活（\${res.durationLabel}），但不包含当前点击的板块权限"
+                            }
                         } else {
-                            activationError = "激活码有效，但不包含当前点击的板块权限"
+                            showQuickActivateDialog = false
                         }
                     } else {
                         activationError = res.message
                     }
                 }) {
-                    Text("验证并进入")
+                    Text(if (targetSite != null) "验证并进入" else "立即激活")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingActivationSite = null }) { Text("取消") }
+                TextButton(onClick = {
+                    pendingActivationSite = null
+                    showQuickActivateDialog = false
+                }) { Text("取消") }
             }
         )
     }
@@ -3184,9 +3697,12 @@ fun ProfileHomeScreen(
     onToggleProxy: () -> Unit,
     onOpenNetwork: () -> Unit,
     onOpenTutorials: () -> Unit,
+    onOpenActivate: () -> Unit,
     onOpenQr: () -> Unit
 ) {
     val context = LocalContext.current
+    var showDevCode by remember { mutableStateOf(false) }
+
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
             colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
@@ -3202,30 +3718,57 @@ fun ProfileHomeScreen(
         ) {
             Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Box(
-                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF0F172A)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(nickname.takeLast(2), color = Color.White, fontWeight = FontWeight.Bold)
-                        }
-                        Column {
-                            Text(nickname, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                            Text("随机账号 · $accountId", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = Color(0xFF64748B))
-                        }
-                    }
-                    HorizontalDivider(color = Color(0xFFF1F5F9))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Text("本机设备安全码", fontSize = 11.sp, color = Color(0xFF64748B))
-                            Text(deviceCode, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(
+                                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF0F172A)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(nickname.takeLast(2), color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                            Column {
+                                Text(nickname, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text("已解锁 $unlockedCount / \${config.categories.size} 板块 · $accountId", fontSize = 12.sp, color = Color(0xFF64748B))
+                            }
                         }
-                        TextButton(onClick = { copyToClipboard(context, "设备安全码", deviceCode) }) {
-                            Text("复制")
+                        Button(
+                            onClick = onOpenActivate,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("输入密钥", fontSize = 12.sp)
+                        }
+                    }
+                    HorizontalDivider(color = Color(0xFFF1F5F9))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { showDevCode = !showDevCode },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (showDevCode) "收起本机设备码" else "查看本机设备码（通用密钥无需复制）",
+                            fontSize = 12.sp,
+                            color = Color(0xFF64748B)
+                        )
+                        Text(if (showDevCode) "▴" else "▾", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                    }
+                    if (showDevCode) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFFF8FAFC))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(deviceCode, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            TextButton(onClick = { copyToClipboard(context, "设备安全码", deviceCode) }) {
+                                Text("复制", fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -3273,7 +3816,7 @@ fun ProfileHomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("导入与管理外部节点链接", fontSize = 13.sp, color = Color(0xFF334155))
+                        Text("导入节点、国家测速与连通性测试", fontSize = 13.sp, color = Color(0xFF334155))
                         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Color(0xFF94A3B8))
                     }
                 }
@@ -3354,10 +3897,12 @@ fun NetworkNodesScreen(
     activeNodeId: String?,
     isConnected: Boolean,
     isConnecting: Boolean,
+    isTestingNodes: Boolean,
     latencyMs: Int,
     hasXrayKernel: Boolean,
     statusNotice: String?,
     onBack: () -> Unit,
+    onTestConnectivity: () -> Unit,
     onImport: (String) -> Unit,
     onSelectNode: (ImportedProxyNode) -> Unit,
     onDeleteNode: (ImportedProxyNode) -> Unit,
@@ -3368,7 +3913,20 @@ fun NetworkNodesScreen(
         TopAppBar(
             colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") } },
-            title = { Text("网络连接 · 真实代理", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+            title = { Text("网络连接 · 测速与节点", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            actions = {
+                TextButton(
+                    enabled = !isTestingNodes && nodes.isNotEmpty(),
+                    onClick = onTestConnectivity
+                ) {
+                    Text(
+                        if (isTestingNodes) "测速中..." else "连通性测试",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isTestingNodes) Color(0xFF94A3B8) else Color(0xFF1D4ED8)
+                    )
+                }
+            }
         )
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
@@ -3400,27 +3958,47 @@ fun NetworkNodesScreen(
             }
 
             Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            when {
-                                isConnecting -> "正在握手并实测连通性..."
-                                isConnected && latencyMs > 0 -> "已真连接 · 延迟 \${latencyMs}ms"
-                                isConnected -> "应用内代理已连接"
-                                else -> "应用内代理未连接"
-                            },
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text("仅本软件内生效，测通海外才显示已连接", fontSize = 12.sp, color = Color(0xFF64748B))
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                when {
+                                    isConnecting -> "正在握手并实测连通性..."
+                                    isConnected && latencyMs > 0 -> "已真连接 · 延迟 \${latencyMs}ms"
+                                    isConnected -> "应用内代理已连接"
+                                    else -> "应用内代理未连接"
+                                },
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text("仅本软件内生效，测通海外才显示已连接", fontSize = 12.sp, color = Color(0xFF64748B))
+                        }
+                        if (isConnecting) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                        } else {
+                            Switch(checked = isConnected, onCheckedChange = { onToggleConnect() })
+                        }
                     }
-                    if (isConnecting) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
-                    } else {
-                        Switch(checked = isConnected, onCheckedChange = { onToggleConnect() })
+
+                    HorizontalDivider(color = Color(0xFFF1F5F9))
+
+                    OutlinedButton(
+                        enabled = !isTestingNodes && nodes.isNotEmpty(),
+                        onClick = onTestConnectivity,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isTestingNodes) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("正在并发测试所有国家节点延迟...", fontSize = 13.sp)
+                        } else {
+                            Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("一键连通性测试 & 国家延迟排序（共 \${nodes.size} 个节点）", fontSize = 13.sp)
+                        }
                     }
                 }
             }
@@ -3451,25 +4029,100 @@ fun NetworkNodesScreen(
                 }
             }
 
+            if (nodes.isNotEmpty()) {
+                Text(
+                    "国家节点列表（点击任意节点立即连接 · 绿色为低延迟）",
+                    fontSize = 12.sp,
+                    color = Color(0xFF64748B),
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+
             nodes.forEach { node ->
                 val selected = node.id == activeNodeId
+                val latencyBg = when {
+                    node.latencyMs in 1..150 -> Color(0xFFECFDF5)
+                    node.latencyMs in 151..350 -> Color(0xFFFFFBEB)
+                    node.latencyMs == 0 || node.latencyMs > 350 -> Color(0xFFFEF2F2)
+                    else -> Color(0xFFF1F5F9)
+                }
+                val latencyColor = when {
+                    node.latencyMs in 1..150 -> Color(0xFF047857)
+                    node.latencyMs in 151..350 -> Color(0xFFB45309)
+                    node.latencyMs == 0 || node.latencyMs > 350 -> Color(0xFFDC2626)
+                    else -> Color(0xFF64748B)
+                }
+                val latencyText = when {
+                    node.latencyMs > 0 -> "\${node.latencyMs}ms"
+                    node.latencyMs == 0 -> "超时"
+                    else -> "未测速"
+                }
+
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = if (selected) Color(0xFFEFF6FF) else Color.White,
-                    modifier = Modifier.fillMaxWidth().clickable { onSelectNode(node) }
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            width = if (selected) 1.5.dp else 0.5.dp,
+                            color = if (selected) Color(0xFF3B82F6) else Color(0xFFE2E8F0),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clickable { onSelectNode(node) }
                 ) {
                     Row(
-                        modifier = Modifier.padding(14.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(node.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    node.regionLabel.ifBlank { "🌐 海外节点" },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF1E40AF)
+                                )
+                                if (selected && isConnected) {
+                                    Text(
+                                        "· 已连接",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF047857)
+                                    )
+                                }
+                            }
+                            Text(
+                                node.name,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             Text(
                                 "\${node.protocol} · \${node.server}:\${node.port}",
                                 fontSize = 11.sp,
                                 color = Color(0xFF64748B),
-                                fontFamily = FontFamily.Monospace
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = latencyBg
+                        ) {
+                            Text(
+                                text = latencyText,
+                                color = latencyColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
                         IconButton(onClick = { onDeleteNode(node) }) {

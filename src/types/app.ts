@@ -67,17 +67,22 @@ export interface ClientDeviceState {
   deviceCode: string;
   unlockedCategoryIds: CategoryId[];
   unlockExpiresAt: Record<string, number | null>; // null = permanent, timestamp ms = expiry
+  usedActivationCodes?: string[];
   isProxyConnected: boolean;
   activeNodeId: string | null;
   nodes: ProxyNode[];
 }
 
+export type LicenseMode = 'universal' | 'device_bound';
+
 export interface LicenseIssueRecord {
   id: string;
   code: string;
+  mode?: LicenseMode;
   deviceCode: string;
   categoryIds: CategoryId[];
-  expiryDays: number; // 0 = permanent
+  expiryDays: number; // 0 = permanent, >0 = days, -1 = minute-based trial
+  expiryMinutes?: number; // e.g. 10 for 10-minute trial
   issuedAt: number;
 }
 

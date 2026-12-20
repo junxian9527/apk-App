@@ -224,16 +224,24 @@ ${antiCopySnippet}
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
+                // 非用户主动点击触发的广告弹窗直接拦截销毁，绝不影响父网页与代理！
+                if (!isUserGesture) return false
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val popupWebView = createHardenedWebView()
                 pushWebViewLayer(popupWebView)
-                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 transport.webView = popupWebView
                 resultMsg.sendToTarget()
                 return true
             }
 
             override fun onCloseWindow(window: WebView?) {
-                closeTopLayer()
+                // 仅关闭子弹窗层，严禁网页脚本关闭主页面退回首页
+                if (window != null && webViewStack.size > 1 && webViewStack.contains(window)) {
+                    webViewStack.remove(window)
+                    webContainer.removeView(window)
+                    window.destroy()
+                    updateHeaderTitle()
+                }
             }
         }
 
@@ -246,6 +254,14 @@ ${antiCopySnippet}
                 if (scheme == "http" || scheme == "https") {
                     view.loadUrl(request.url.toString())
                 }
+                return true
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: android.webkit.RenderProcessGoneDetail
+            ): Boolean {
+                // 返回 true 防止广告页面内存溢出崩溃拖垮整个 App 与 VPN 通道
                 return true
             }
 
@@ -437,6 +453,7 @@ object OfflineLicenseVerifier {
 
     private const val BASE32_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
     private const val EPOCH_BASE_DAYS = 20089L // 2025-01-01
+    private const val MINUTE_DURATION_OFFSET = 65000 // 65010 = 10 分钟体验
     // 请与电脑本地发卡台配置保持一致（正式版放至 JNI nativeGetSignSecret()）
     private const val SIGN_SECRET = "${config.masterSignSecret}"
 
@@ -444,6 +461,8 @@ object OfflineLicenseVerifier {
         val valid: Boolean,
         val unlockedMask: Int = 0,
         val expiryDays: Int = 0,
+        val expiryMinutes: Int = 0,
+        val isUniversal: Boolean = false,
         val message: String = ""
     )
 
@@ -457,7 +476,7 @@ object OfflineLicenseVerifier {
 
     fun verify(activationCode: String, deviceCode: String): VerificationResult {
         val clean = activationCode.uppercase().replace(Regex("[^A-Z0-9]"), "")
-        if (clean.length != 16) return VerificationResult(false, message = "激活码格式错误")
+        if (clean.length != 16) return VerificationResult(false, message = "密钥格式错误")
 
         val raw = base32ToBytes(clean) ?: return VerificationResult(false, message = "包含非法字符")
         if (raw.size < 10) return VerificationResult(false, message = "长度不足")
@@ -466,27 +485,32 @@ object OfflineLicenseVerifier {
         val providedMac = raw.copyOfRange(5, 10)
         val version = (payload[0].toInt() ushr 4) and 0x0F
         val bitmask = payload[0].toInt() and 0x0F
-        if (version != 1 || bitmask == 0) return VerificationResult(false, message = "无效授权版本")
+        if ((version != 1 && version != 2) || bitmask == 0) return VerificationResult(false, message = "无效授权版本")
 
-        val cleanDevice = deviceCode.uppercase().replace(Regex("[^A-Z0-9]"), "")
+        val isUniversal = version == 2
+        val signPrefix = if (isUniversal) "UNIVERSAL_KEY_V2|" else "\${deviceCode.uppercase().replace(Regex("[^A-Z0-9]"), "")}|"
         val mac = Mac.getInstance("HmacSHA256").apply {
             init(SecretKeySpec(SIGN_SECRET.toByteArray(Charsets.UTF_8), "HmacSHA256"))
         }
-        mac.update("$cleanDevice|".toByteArray(Charsets.UTF_8))
+        mac.update(signPrefix.toByteArray(Charsets.UTF_8))
         val expectedMac = mac.doFinal(payload).copyOfRange(0, 5)
 
         if (!MessageDigest.isEqual(providedMac, expectedMac)) {
-            return VerificationResult(false, message = "激活码与本机设备安全码不匹配")
+            return VerificationResult(false, message = if (isUniversal) "密钥无效" else "与本机设备安全码不匹配")
+        }
+
+        val durationCode = ((payload[3].toInt() and 0xFF) shl 8) or (payload[4].toInt() and 0xFF)
+        if (durationCode > MINUTE_DURATION_OFFSET) {
+            return VerificationResult(true, unlockedMask = bitmask, expiryMinutes = durationCode - MINUTE_DURATION_OFFSET, isUniversal = isUniversal, message = "体验激活成功")
         }
 
         val issueDay = ((payload[1].toInt() and 0xFF) shl 8) or (payload[2].toInt() and 0xFF)
-        val expiryDays = ((payload[3].toInt() and 0xFF) shl 8) or (payload[4].toInt() and 0xFF)
         val today = (System.currentTimeMillis() / 86400000L) - EPOCH_BASE_DAYS
-        if (expiryDays > 0 && today > issueDay + expiryDays) {
+        if (!isUniversal && durationCode > 0 && today > issueDay + durationCode) {
             return VerificationResult(false, message = "授权已到期")
         }
 
-        return VerificationResult(true, unlockedMask = bitmask, expiryDays = expiryDays, message = "激活成功")
+        return VerificationResult(true, unlockedMask = bitmask, expiryDays = durationCode, isUniversal = isUniversal, message = "激活成功")
     }
 
     private fun bytesToBase32(bytes: ByteArray): String {
@@ -568,19 +592,19 @@ object ConfigDecryptor {
     {
       filename: 'SecureWebViewActivity.kt',
       path: `app/src/main/java/${pkg.replace(/\./g, '/')}/ui/SecureWebViewActivity.kt`,
-      summary: '无地址栏多窗口 WebView、图片上传 (onShowFileChooser) 与代理图片/文件下载保存相册',
+      summary: '无地址栏安全容器、外链广告自动关闭防掉线、渲染防崩溃保护与图片上传下载',
       code: secureWebViewKt,
     },
     {
       filename: 'InAppProxyManager.kt',
       path: `app/src/main/java/${pkg.replace(/\./g, '/')}/proxy/InAppProxyManager.kt`,
-      summary: '方式二：真实 Xray 内核 (libv2ray.aar) + ProxyController + 真实 204 连通性校验',
+      summary: '方式二：Xray 内核 (libv2ray.aar) + 多国家节点并发测速延迟排序 + 204 连通性校验',
       code: inAppProxyKt,
     },
     {
       filename: 'OfflineLicenseVerifier.kt',
       path: `app/src/main/java/${pkg.replace(/\./g, '/')}/security/OfflineLicenseVerifier.kt`,
-      summary: '离线一机一码 HMAC-SHA256 校验与 4 板块权限位图解码',
+      summary: '支持免设备码直发 V2 密钥、一机一码 V1 密钥与 10 分钟体验自动到期校验',
       code: offlineLicenseKt,
     },
     {

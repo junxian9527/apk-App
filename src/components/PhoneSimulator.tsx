@@ -37,6 +37,7 @@ import {
   WorkspaceConfig,
 } from '../types/app';
 import {
+  normalizeCodeInput,
   parseProxyNodeInput,
   verifyOfflineActivationCode,
 } from '../utils/cryptoEngine';
@@ -158,6 +159,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   const [nodeImportFeedback, setNodeImportFeedback] = useState<string | null>(null);
   const [testingLatency, setTestingLatency] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [showDeviceCodeInSheet, setShowDeviceCodeInSheet] = useState(false);
 
   // Sync prefilled activation code from Admin Keygen when clicked
   React.useEffect(() => {
@@ -241,16 +243,24 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
     setWebViewNotice(null);
   };
 
+  const isCategoryCurrentlyUnlocked = (catId: CategoryId): boolean => {
+    if (!device.unlockedCategoryIds.includes(catId)) return false;
+    const exp = device.unlockExpiresAt[catId];
+    if (exp && exp > 0 && exp <= Date.now()) return false;
+    return true;
+  };
+
   /**
    * Clicking a cover card:
-   * 1. First check if this category is activated; if NOT, pop up the activation modal!
+   * 1. First check if this category is activated (and not expired); if NOT, pop up the activation modal!
    * 2. Then check if Method 2 in-app proxy is connected; if NOT, prompt quick connect!
    * 3. Otherwise open the Secure WebView container!
    */
   const handleCoverClick = (site: SiteEntry) => {
-    const isUnlocked = device.unlockedCategoryIds.includes(site.categoryId);
+    const isUnlocked = isCategoryCurrentlyUnlocked(site.categoryId);
     if (!isUnlocked) {
       setActivationFeedback(null);
+      setShowDeviceCodeInSheet(false);
       setPendingSiteNeedsActivation(site);
       return;
     }
@@ -264,18 +274,26 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   const handleVerifyActivation = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!activationInput.trim()) {
-      setActivationFeedback({ type: 'error', text: '请输入 16 位离线激活码' });
+      setActivationFeedback({ type: 'error', text: '请输入 16 位授权密钥' });
       return;
     }
 
+    const cleanCode = normalizeCodeInput(activationInput);
     const result = await verifyOfflineActivationCode(
-      activationInput,
+      cleanCode,
       device.deviceCode,
       config.masterSignSecret
     );
 
     if (!result.valid) {
-      setActivationFeedback({ type: 'error', text: result.reason || '激活码验证失败' });
+      setActivationFeedback({ type: 'error', text: result.reason || '密钥验证失败' });
+      return;
+    }
+
+    const isShortTrial = result.expiryMinutes > 0;
+    const usedCodes = device.usedActivationCodes || [];
+    if (isShortTrial && usedCodes.includes(cleanCode)) {
+      setActivationFeedback({ type: 'error', text: '该体验密钥已在本机使用过，无法重复体验' });
       return;
     }
 
@@ -285,10 +303,14 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
       result.categoryIds.forEach((cid) => {
         nextExpiries[cid] = result.expiresAt;
       });
+      const nextUsed = isShortTrial
+        ? Array.from(new Set([...(prev.usedActivationCodes || []), cleanCode]))
+        : prev.usedActivationCodes || [];
       return {
         ...prev,
         unlockedCategoryIds: merged,
         unlockExpiresAt: nextExpiries,
+        usedActivationCodes: nextUsed,
       };
     });
 
@@ -313,7 +335,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
       } else {
         setActivationFeedback({
           type: 'error',
-          text: `已解锁「${unlockedNames}」，但该激活码不包含当前点击的板块`,
+          text: `已解锁「${unlockedNames}」（${result.durationLabel || '有效'}），但不包含当前点击的板块`,
         });
         return;
       }
@@ -321,7 +343,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
 
     setActivationFeedback({
       type: 'success',
-      text: `离线验签通过，已解锁：${unlockedNames}`,
+      text: `离线验签通过（${result.durationLabel || '有效'}），已解锁：${unlockedNames}`,
     });
   };
 
@@ -395,17 +417,8 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   };
 
   const handleSimulateAdPopup = () => {
-    const adDepth = webViewLayers.filter((l) => l.kind === 'ad').length + 1;
-    setWebViewLayers((prev) => [
-      ...prev,
-      {
-        id: `layer_ad_${Date.now()}`,
-        kind: 'ad',
-        title: `网页弹出推广层 #${adDepth}`,
-        subtitle: '模拟境外网站内部自动弹出的第三方广告/跳转页',
-        history: ['广告落地页'],
-      },
-    ]);
+    // Upgraded APK behavior: external ad popup is auto-closed silently without touching parent page or VPN!
+    showSecurityNotice('已自动拦截并关闭广告跳转，当前网页与代理均不受影响');
   };
 
   const handleImportNodes = () => {
@@ -432,14 +445,21 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   const handleTestAllLatency = () => {
     setTestingLatency(true);
     window.setTimeout(() => {
-      onUpdateDevice((prev) => ({
-        ...prev,
-        nodes: prev.nodes.map((n) => ({
-          ...n,
-          latencyMs: 32 + Math.floor(Math.random() * 115),
-        })),
-      }));
+      onUpdateDevice((prev) => {
+        const tested = prev.nodes
+          .map((n) => ({
+            ...n,
+            latencyMs: 36 + Math.floor(Math.random() * 240),
+          }))
+          .sort((a, b) => a.latencyMs - b.latencyMs);
+        return {
+          ...prev,
+          nodes: tested,
+        };
+      });
       setTestingLatency(false);
+      setNodeImportFeedback('连通性测试完成：已按国家延迟从低到高自动排序');
+      window.setTimeout(() => setNodeImportFeedback(null), 2800);
     }, 450);
   };
 
@@ -708,17 +728,17 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                       )}
                     </div>
 
-                    {/* Interactive Test Trigger for Ad Popup Layer */}
+                    {/* Interactive Test Trigger for Ad Auto-Close Shield */}
                     <button
                       type="button"
                       onClick={handleSimulateAdPopup}
-                      className="w-full rounded-xl border border-dashed border-amber-400 bg-amber-50/70 hover:bg-amber-50 px-3.5 py-3 text-left transition-colors"
+                      className="w-full rounded-xl border border-dashed border-emerald-400 bg-emerald-50/70 hover:bg-emerald-50 px-3.5 py-3 text-left transition-colors"
                     >
-                      <div className="text-[12.5px] font-semibold text-amber-900">
-                        模拟网站内部弹出广告层
+                      <div className="text-[12.5px] font-semibold text-emerald-900">
+                        测试：网页弹出广告自动静默关闭
                       </div>
-                      <div className="text-[11.5px] text-amber-700 mt-0.5">
-                        点击模拟广告跳出，然后按右上角「退出」测试一键关层退回封面
+                      <div className="text-[11.5px] text-emerald-700 mt-0.5">
+                        外站广告弹窗会被直接销毁，绝不断开 VPN，也不打断当前网页操作
                       </div>
                     </button>
                   </div>
@@ -1029,43 +1049,55 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                             <ArrowLeft className="w-5 h-5" />
                           </button>
                           <h1 className="text-[15px] font-semibold text-slate-900">
-                            网络连接 · 内置节点
+                            网络连接 · 测速与节点
                           </h1>
                           <button
                             type="button"
                             onClick={handleTestAllLatency}
-                            className="min-h-[36px] px-2.5 text-[12px] font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                            className="min-h-[36px] px-2.5 text-[12px] font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap"
                           >
-                            {testingLatency ? '测速中...' : '全部测速'}
+                            {testingLatency ? '测速中...' : '连通性测试'}
                           </button>
                         </div>
 
                         <div className="p-3.5 space-y-3.5">
-                          <div className="bg-white rounded-2xl border border-slate-200/80 p-4 flex items-center justify-between">
-                            <div>
-                              <div className="text-[14px] font-semibold text-slate-900">
-                                {device.isProxyConnected ? '应用内代理已开启' : '应用内代理未开启'}
+                          <div className="bg-white rounded-2xl border border-slate-200/80 p-4 space-y-3">
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-[14px] font-semibold text-slate-900">
+                                  {device.isProxyConnected ? '应用内代理已开启' : '应用内代理未开启'}
+                                </div>
+                                <div className="text-[11.5px] text-slate-500 mt-0.5">
+                                  本地端口 127.0.0.1:10809 · 不接管系统网络
+                                </div>
                               </div>
-                              <div className="text-[11.5px] text-slate-500 mt-0.5">
-                                本地端口 127.0.0.1:10809 · 不接管系统网络
-                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateDevice((prev) => ({
+                                    ...prev,
+                                    isProxyConnected: !prev.isProxyConnected,
+                                  }))
+                                }
+                                className={`w-12 h-7 rounded-full transition-colors p-1 flex items-center ${
+                                  device.isProxyConnected
+                                    ? 'bg-emerald-600 justify-end'
+                                    : 'bg-slate-300 justify-start'
+                                }`}
+                                aria-label="切换应用内代理"
+                              >
+                                <span className="w-5 h-5 rounded-full bg-white shadow-sm block" />
+                              </button>
                             </div>
                             <button
                               type="button"
-                              onClick={() =>
-                                onUpdateDevice((prev) => ({
-                                  ...prev,
-                                  isProxyConnected: !prev.isProxyConnected,
-                                }))
-                              }
-                              className={`w-12 h-7 rounded-full transition-colors p-1 flex items-center ${
-                                device.isProxyConnected
-                                  ? 'bg-emerald-600 justify-end'
-                                  : 'bg-slate-300 justify-start'
-                              }`}
-                              aria-label="切换应用内代理"
+                              onClick={handleTestAllLatency}
+                              disabled={testingLatency}
+                              className="w-full h-9 rounded-xl border border-blue-200 bg-blue-50/60 hover:bg-blue-50 text-blue-800 text-[12px] font-medium transition-colors"
                             >
-                              <span className="w-5 h-5 rounded-full bg-white shadow-sm block" />
+                              {testingLatency
+                                ? '正在并发测试各国节点延迟...'
+                                : `一键连通性测试 & 按低延迟排序（${device.nodes.length} 个节点）`}
                             </button>
                           </div>
 
@@ -1097,10 +1129,16 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
 
                           <div className="space-y-2">
                             <div className="text-[12px] font-medium text-slate-500 px-1">
-                              已导入节点（{device.nodes.length}）
+                              国家节点与实时延迟（{device.nodes.length}）
                             </div>
                             {device.nodes.map((node) => {
                               const isSelected = node.id === activeNode?.id;
+                              const latencyClass =
+                                node.latencyMs > 0 && node.latencyMs < 150
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : node.latencyMs <= 350
+                                  ? 'bg-amber-50 text-amber-700'
+                                  : 'bg-red-50 text-red-600';
                               return (
                                 <div
                                   key={node.id}
@@ -1111,33 +1149,39 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                                       isProxyConnected: true,
                                     }))
                                   }
-                                  className={`bg-white rounded-xl border p-3.5 flex items-center justify-between cursor-pointer transition-colors ${
+                                  className={`bg-white rounded-xl border p-3 flex items-center justify-between cursor-pointer transition-colors ${
                                     isSelected
                                       ? 'border-blue-600 bg-blue-50/30'
                                       : 'border-slate-200/80 hover:bg-slate-50'
                                   }`}
                                 >
                                   <div className="min-w-0 pr-2">
-                                    <div className="text-[13.5px] font-semibold text-slate-900 truncate">
+                                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-blue-700">
+                                      <span>{node.region}</span>
+                                      {isSelected && device.isProxyConnected && (
+                                        <span className="text-emerald-700">· 已连</span>
+                                      )}
+                                    </div>
+                                    <div className="text-[13px] font-semibold text-slate-900 truncate mt-0.5">
                                       {node.name}
                                     </div>
-                                    <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-                                      {node.protocol} · {node.region} · {node.latencyMs}ms
+                                    <div className="text-[10.5px] text-slate-500 font-mono tabular-nums mt-0.5">
+                                      {node.protocol} · {node.server}:{node.port}
                                     </div>
                                   </div>
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    {isSelected && (
-                                      <span className="text-[11px] font-medium text-blue-700">
-                                        当前
-                                      </span>
-                                    )}
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <span
+                                      className={`px-2 py-0.5 rounded-md font-mono tabular-nums text-[11.5px] font-bold ${latencyClass}`}
+                                    >
+                                      {node.latencyMs}ms
+                                    </span>
                                     <button
                                       type="button"
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         handleDeleteNode(node.id);
                                       }}
-                                      className="p-2 text-slate-400 hover:text-red-600 rounded-lg"
+                                      className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg"
                                       aria-label="删除节点"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
@@ -1325,8 +1369,15 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                         <div className="p-3.5 space-y-3.5">
                           <div className="bg-white rounded-2xl border border-slate-200/80 divide-y divide-slate-100">
                             {config.categories.map((cat) => {
-                              const unlocked = device.unlockedCategoryIds.includes(cat.id);
+                              const unlocked = isCategoryCurrentlyUnlocked(cat.id);
                               const exp = device.unlockExpiresAt[cat.id];
+                              const expText = !unlocked
+                                ? '未激活'
+                                : !exp
+                                ? '已永久解锁'
+                                : exp - Date.now() < 3600_000
+                                ? `体验有效至 ${new Date(exp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
+                                : `有效期至 ${new Date(exp).toLocaleDateString('zh-CN')}`;
                               return (
                                 <div
                                   key={cat.id}
@@ -1337,11 +1388,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                                       {cat.fullName}
                                     </div>
                                     <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                                      {unlocked
-                                        ? exp
-                                          ? `有效期至 ${new Date(exp).toLocaleDateString('zh-CN')}`
-                                          : '已永久解锁'
-                                        : '未激活'}
+                                      {expText}
                                     </div>
                                   </div>
                                   <span
@@ -1436,39 +1483,16 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                       </button>
                     </div>
 
-                    {/* Device Security Code */}
-                    <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-[11px] text-slate-500">本机设备安全码</div>
-                        <div className="font-mono tabular-nums text-[14px] font-semibold text-slate-950 tracking-wider mt-0.5">
-                          {device.deviceCode}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleCopyDeviceCode}
-                        className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-[11.5px] font-medium text-blue-700 hover:bg-blue-50 flex items-center gap-1 shrink-0"
-                      >
-                        {copiedKey ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>复制</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
+                    <p className="text-[12px] text-slate-500 leading-relaxed">
+                      直接输入管理员发给你的 16 位授权密钥即可解锁（支持 10 分钟体验 / 月卡 / 年卡 / 永久）。
+                    </p>
 
                     <form onSubmit={handleVerifyActivation} className="space-y-2.5">
                       <input
                         type="text"
                         value={activationInput}
                         onChange={(e) => setActivationInput(e.target.value.toUpperCase())}
-                        placeholder="输入 16 位离线激活码 XXXX-XXXX-XXXX-XXXX"
+                        placeholder="输入 16 位授权密钥 XXXX-XXXX-XXXX-XXXX"
                         className="w-full h-11 px-3.5 rounded-xl border border-slate-300 bg-white font-mono text-[13px] tracking-wider text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
                       />
 
@@ -1491,6 +1515,48 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                         验证并解锁进入站点
                       </button>
                     </form>
+
+                    {/* Optional Collapsible Device Code (only for V1 device-bound mode) */}
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setShowDeviceCodeInSheet((v) => !v)}
+                        className="text-[11.5px] text-slate-500 hover:text-slate-800"
+                      >
+                        {showDeviceCodeInSheet
+                          ? '收起本机设备码 ▴'
+                          : '需要一机一码？点击查看本机设备码 ▾'}
+                      </button>
+                      {showDeviceCodeInSheet && (
+                        <div className="mt-2 rounded-xl bg-slate-50 border border-slate-200/80 p-3 flex items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[10.5px] text-slate-500">
+                              本机设备码（仅一机一码需要）
+                            </div>
+                            <div className="font-mono tabular-nums text-[13.5px] font-semibold text-slate-950 tracking-wider mt-0.5">
+                              {device.deviceCode}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleCopyDeviceCode}
+                            className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-[11.5px] font-medium text-blue-700 hover:bg-blue-50 flex items-center gap-1 shrink-0"
+                          >
+                            {copiedKey ? (
+                              <>
+                                <Check className="w-3.5 h-3.5" />
+                                <span>已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>复制</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
                     {config.contact.enabled && (
                       <button

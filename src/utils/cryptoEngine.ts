@@ -90,44 +90,84 @@ export function decodeCategoryBitmask(mask: number): CategoryId[] {
   return list;
 }
 
+export const MINUTE_DURATION_OFFSET = 65000; // 65001..65535 encodes 1..535 minutes (e.g. 65010 = 10 minutes)
+
+export function encodeDurationCode(expiryDays: number, expiryMinutes = 0): number {
+  if (expiryMinutes > 0) {
+    const clampedMin = Math.max(1, Math.min(535, Math.floor(expiryMinutes)));
+    return MINUTE_DURATION_OFFSET + clampedMin;
+  }
+  return Math.max(0, Math.min(60000, Math.floor(expiryDays)));
+}
+
+export function formatDurationLabel(expiryDays: number, expiryMinutes = 0): string {
+  if (expiryMinutes > 0) return `${expiryMinutes} 分钟体验`;
+  if (expiryDays === 0) return '永久有效';
+  if (expiryDays === 30) return '1 个月 (30天)';
+  if (expiryDays === 90) return '1 季度 (90天)';
+  if (expiryDays === 365) return '1 年 (365天)';
+  return `${expiryDays} 天`;
+}
+
 /**
- * Generates an offline device-bound activation code using HMAC-SHA256.
- * Payload (5 bytes):
- *   byte 0: version (0x01 << 4) | categoryBitmask (4 bits)
- *   byte 1..2: issueDay (uint16 big-endian, days since 2025-01-01)
- *   byte 3..4: expiryDays (uint16 big-endian, 0 = permanent)
- * Signature (5 bytes): truncated HMAC-SHA256(secret, deviceCode + "|" + payload)
- * Total: 10 bytes -> 16 Base32 chars -> formatted as XXXX-XXXX-XXXX-XXXX
+ * Generates an offline 16-char activation code using HMAC-SHA256.
+ * Supports two modes seamlessly inside the same 10-byte / 16-char Base32 format:
+ *   - mode = 'universal' (Version 2): NO customer device code needed! Send APK + key directly.
+ *       byte 0: (2 << 4) | categoryBitmask
+ *       byte 1..2: random 16-bit nonce (unique key every time)
+ *       byte 3..4: durationCode (0=permanent, 1..60000=days, 65001..65535=minutes e.g. 65010=10 min)
+ *       signature: HMAC-SHA256(secret, "UNIVERSAL_KEY_V2|" + payload)[0..4]
+ *   - mode = 'device_bound' (Version 1): Bound strictly to customer's deviceCode.
+ *       byte 0: (1 << 4) | categoryBitmask
+ *       byte 1..2: issueDay (uint16 days since 2025-01-01)
+ *       byte 3..4: durationCode (0=permanent, 1..60000=days, 65001..65535=minutes)
+ *       signature: HMAC-SHA256(secret, cleanDeviceCode + "|" + payload)[0..4]
  */
 export async function generateOfflineActivationCode(
   deviceCode: string,
   categoryIds: CategoryId[],
   expiryDays: number,
-  masterSecret: string
+  masterSecret: string,
+  options?: { mode?: 'universal' | 'device_bound'; expiryMinutes?: number }
 ): Promise<string> {
-  const cleanDevice = normalizeCodeInput(deviceCode);
-  if (cleanDevice.length < 6) {
-    throw new Error('设备安全码格式不正确，至少需要 6 位字符');
-  }
+  const mode = options?.mode || 'device_bound';
+  const expiryMinutes = options?.expiryMinutes || 0;
   const bitmask = encodeCategoryBitmask(categoryIds);
   if (bitmask === 0) {
     throw new Error('请至少选择一个需要解锁的板块');
   }
 
-  const issueDay = getTodayEpochDay();
-  const clampedExpiry = Math.max(0, Math.min(65535, Math.floor(expiryDays)));
-
+  const durationCode = encodeDurationCode(expiryDays, expiryMinutes);
   const payload = new Uint8Array(5);
-  payload[0] = (0x01 << 4) | (bitmask & 0x0f);
-  payload[1] = (issueDay >>> 8) & 0xff;
-  payload[2] = issueDay & 0xff;
-  payload[3] = (clampedExpiry >>> 8) & 0xff;
-  payload[4] = clampedExpiry & 0xff;
 
-  const deviceBytes = new TextEncoder().encode(`${cleanDevice}|`);
-  const signInput = new Uint8Array(deviceBytes.length + payload.length);
-  signInput.set(deviceBytes, 0);
-  signInput.set(payload, deviceBytes.length);
+  let signPrefix = '';
+  if (mode === 'universal') {
+    const rand = new Uint8Array(2);
+    crypto.getRandomValues(rand);
+    payload[0] = (0x02 << 4) | (bitmask & 0x0f);
+    payload[1] = rand[0];
+    payload[2] = rand[1];
+    payload[3] = (durationCode >>> 8) & 0xff;
+    payload[4] = durationCode & 0xff;
+    signPrefix = 'UNIVERSAL_KEY_V2|';
+  } else {
+    const cleanDevice = normalizeCodeInput(deviceCode);
+    if (cleanDevice.length < 6) {
+      throw new Error('设备安全码格式不正确，至少需要 6 位字符');
+    }
+    const issueDay = getTodayEpochDay();
+    payload[0] = (0x01 << 4) | (bitmask & 0x0f);
+    payload[1] = (issueDay >>> 8) & 0xff;
+    payload[2] = issueDay & 0xff;
+    payload[3] = (durationCode >>> 8) & 0xff;
+    payload[4] = durationCode & 0xff;
+    signPrefix = `${cleanDevice}|`;
+  }
+
+  const prefixBytes = new TextEncoder().encode(signPrefix);
+  const signInput = new Uint8Array(prefixBytes.length + payload.length);
+  signInput.set(prefixBytes, 0);
+  signInput.set(payload, prefixBytes.length);
 
   const mac = await computeHmacBytes(masterSecret, signInput);
   const fullToken = new Uint8Array(10);
@@ -140,13 +180,18 @@ export async function generateOfflineActivationCode(
 export interface VerifyLicenseResult {
   valid: boolean;
   reason?: string;
+  isUniversal?: boolean;
   categoryIds: CategoryId[];
   expiresAt: number | null; // null = permanent
   expiryDays: number;
+  expiryMinutes: number;
+  durationLabel?: string;
 }
 
 /**
  * Offline verification inside Android client (replicated faithfully in TypeScript).
+ * Transparently verifies both V2 universal direct keys and V1 device-bound keys,
+ * including 10-minute trial codes!
  */
 export async function verifyOfflineActivationCode(
   code: string,
@@ -155,12 +200,26 @@ export async function verifyOfflineActivationCode(
 ): Promise<VerifyLicenseResult> {
   const cleanCode = normalizeCodeInput(code);
   if (cleanCode.length !== 16) {
-    return { valid: false, reason: '激活码长度不正确，应为 16 位字符', categoryIds: [], expiresAt: null, expiryDays: 0 };
+    return {
+      valid: false,
+      reason: '密钥长度不正确，应为 16 位字符',
+      categoryIds: [],
+      expiresAt: null,
+      expiryDays: 0,
+      expiryMinutes: 0,
+    };
   }
 
   const rawBytes = base32ToBytes(cleanCode);
   if (!rawBytes || rawBytes.length < 10) {
-    return { valid: false, reason: '激活码包含非法字符，请检查后重试', categoryIds: [], expiresAt: null, expiryDays: 0 };
+    return {
+      valid: false,
+      reason: '密钥包含非法字符，请检查后重试',
+      categoryIds: [],
+      expiresAt: null,
+      expiryDays: 0,
+      expiryMinutes: 0,
+    };
   }
 
   const payload = rawBytes.slice(0, 5);
@@ -168,19 +227,29 @@ export async function verifyOfflineActivationCode(
 
   const version = (payload[0] >>> 4) & 0x0f;
   const bitmask = payload[0] & 0x0f;
-  if (version !== 1 || bitmask === 0) {
-    return { valid: false, reason: '激活码协议版本不匹配或无有效权限', categoryIds: [], expiresAt: null, expiryDays: 0 };
+  if ((version !== 1 && version !== 2) || bitmask === 0) {
+    return {
+      valid: false,
+      reason: '密钥协议版本不匹配或无有效权限',
+      categoryIds: [],
+      expiresAt: null,
+      expiryDays: 0,
+      expiryMinutes: 0,
+    };
   }
 
-  const cleanDevice = normalizeCodeInput(currentDeviceCode);
-  const deviceBytes = new TextEncoder().encode(`${cleanDevice}|`);
-  const signInput = new Uint8Array(deviceBytes.length + payload.length);
-  signInput.set(deviceBytes, 0);
-  signInput.set(payload, deviceBytes.length);
+  const isUniversal = version === 2;
+  const signPrefix = isUniversal
+    ? 'UNIVERSAL_KEY_V2|'
+    : `${normalizeCodeInput(currentDeviceCode)}|`;
+
+  const prefixBytes = new TextEncoder().encode(signPrefix);
+  const signInput = new Uint8Array(prefixBytes.length + payload.length);
+  signInput.set(prefixBytes, 0);
+  signInput.set(payload, prefixBytes.length);
 
   const expectedMac = (await computeHmacBytes(masterSecret, signInput)).slice(0, 5);
 
-  // Constant-time comparison
   let diff = 0;
   for (let i = 0; i < 5; i++) {
     diff |= providedMac[i] ^ expectedMac[i];
@@ -188,36 +257,54 @@ export async function verifyOfflineActivationCode(
   if (diff !== 0) {
     return {
       valid: false,
-      reason: '校验失败：激活码无效，或与当前手机设备安全码不匹配',
+      reason: isUniversal
+        ? '密钥校验失败：无效或已损坏的授权密钥'
+        : '校验失败：该一机一码密钥与当前手机设备安全码不匹配',
       categoryIds: [],
       expiresAt: null,
       expiryDays: 0,
+      expiryMinutes: 0,
     };
   }
 
-  const issueDay = (payload[1] << 8) | payload[2];
-  const expiryDays = (payload[3] << 8) | payload[4];
-  const today = getTodayEpochDay();
-
+  const durationCode = (payload[3] << 8) | payload[4];
+  let expiryDays = 0;
+  let expiryMinutes = 0;
   let expiresAt: number | null = null;
-  if (expiryDays > 0) {
-    if (today > issueDay + expiryDays) {
-      return {
-        valid: false,
-        reason: '该激活码已超过有效期，请联系管理员续期',
-        categoryIds: [],
-        expiresAt: null,
-        expiryDays,
-      };
+
+  if (durationCode > MINUTE_DURATION_OFFSET) {
+    expiryMinutes = durationCode - MINUTE_DURATION_OFFSET;
+    expiresAt = Date.now() + expiryMinutes * 60 * 1000;
+  } else if (durationCode > 0) {
+    expiryDays = durationCode;
+    if (isUniversal) {
+      // V2 universal key starts counting from the moment customer activates it!
+      expiresAt = Date.now() + expiryDays * 86400000;
+    } else {
+      const issueDay = (payload[1] << 8) | payload[2];
+      const today = getTodayEpochDay();
+      if (today > issueDay + expiryDays) {
+        return {
+          valid: false,
+          reason: '该激活码已超过有效期，请联系管理员续期',
+          categoryIds: [],
+          expiresAt: null,
+          expiryDays,
+          expiryMinutes: 0,
+        };
+      }
+      expiresAt = (EPOCH_BASE_DAYS + issueDay + expiryDays) * 86400000;
     }
-    expiresAt = (EPOCH_BASE_DAYS + issueDay + expiryDays) * 86400000;
   }
 
   return {
     valid: true,
+    isUniversal,
     categoryIds: decodeCategoryBitmask(bitmask),
     expiresAt,
     expiryDays,
+    expiryMinutes,
+    durationLabel: formatDurationLabel(expiryDays, expiryMinutes),
   };
 }
 
