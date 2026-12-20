@@ -590,18 +590,84 @@ if (-not (Test-Path $storeFileWin) -and -not (Test-Path ($storeFileWin + '.jks')
 }
 Write-Host ('[1/4] 签名密钥校验通过: ' + $storeFileWin) -ForegroundColor Green
 
-$jbrCandidates = @(
+function Get-JdkMajorVersion([string]$jdkDir) {
+    if ([string]::IsNullOrWhiteSpace($jdkDir)) { return 0 }
+    if (-not (Test-Path (Join-Path $jdkDir 'bin\\java.exe'))) { return 0 }
+    $releaseFile = Join-Path $jdkDir 'release'
+    if (Test-Path $releaseFile) {
+        $line = Get-Content $releaseFile -ErrorAction SilentlyContinue | Where-Object { $_ -match '^JAVA_VERSION=' } | Select-Object -First 1
+        if ($line -match '"(\\d+)') { return [int]$matches[1] }
+    }
+    return 0
+}
+
+$jdkSearchList = New-Object System.Collections.Generic.List[string]
+foreach ($baseDir in @(
+    (Join-Path $env:USERPROFILE '.jdks'),
+    'C:\\Program Files\\Java',
+    'C:\\Program Files\\Eclipse Adoptium',
+    'C:\\Program Files\\Microsoft',
+    'C:\\Program Files\\Zulu',
+    'C:\\Program Files\\Amazon Corretto'
+)) {
+    if (Test-Path $baseDir) {
+        Get-ChildItem -Path $baseDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $jdkSearchList.Add($_.FullName)
+            Get-ChildItem -Path $_.FullName -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $jdkSearchList.Add($_.FullName)
+            }
+        }
+    }
+}
+foreach ($directDir in @(
     $env:JAVA_HOME,
     'C:\\Program Files\\Android\\Android Studio\\jbr',
     'C:\\Program Files\\Android\\Android Studio\\jre'
-)
-$javaHome = $jbrCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\\java.exe')) } | Select-Object -First 1
+)) {
+    if (-not [string]::IsNullOrWhiteSpace($directDir)) { $jdkSearchList.Add($directDir) }
+}
+
+$javaHome = $null
+$bestVer = 0
+foreach ($dir in ($jdkSearchList | Select-Object -Unique)) {
+    $ver = Get-JdkMajorVersion $dir
+    if ($ver -ge 17 -and $ver -le 23) {
+        if ($ver -eq 21) { $javaHome = $dir; $bestVer = $ver; break }
+        if ($ver -eq 17 -and $bestVer -ne 21) { $javaHome = $dir; $bestVer = $ver }
+        if (-not $javaHome) { $javaHome = $dir; $bestVer = $ver }
+    }
+}
+
 if (-not $javaHome) {
-    Write-Host '[错误] 未找到 Android Studio 内置 JDK，请确认 Android Studio 安装路径。' -ForegroundColor Red
+    Write-Host '[2/4] 检测到你电脑 Android Studio 自带的是最新 JDK 25，而 Gradle 8.9 需要 JDK 17/21。' -ForegroundColor Yellow
+    Write-Host '正在自动下载绿色免安装版 JDK 21 到用户目录（仅需下载一次，以后永久秒用）...' -ForegroundColor Cyan
+    $jdksRoot = Join-Path $env:USERPROFILE '.jdks'
+    $targetJdkDir = Join-Path $jdksRoot 'temurin-21'
+    $zipPath = Join-Path $env:TEMP 'temurin-jdk21-win-x64.zip'
+    if (-not (Test-Path $jdksRoot)) { New-Item -ItemType Directory -Path $jdksRoot -Force | Out-Null }
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri 'https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jdk/hotspot/normal/eclipse' -OutFile $zipPath
+    Write-Host '下载完成，正在解压绿色 JDK 21...'
+    if (Test-Path $targetJdkDir) { Remove-Item -Recurse -Force $targetJdkDir }
+    Expand-Archive -Path $zipPath -DestinationPath $targetJdkDir -Force
+    Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+    $inner = Get-ChildItem -Path $targetJdkDir -Directory | Select-Object -First 1
+    if ($inner -and (Test-Path (Join-Path $inner.FullName 'bin\\java.exe'))) {
+        $javaHome = $inner.FullName
+        $bestVer = 21
+    } elseif (Test-Path (Join-Path $targetJdkDir 'bin\\java.exe')) {
+        $javaHome = $targetJdkDir
+        $bestVer = 21
+    }
+}
+
+if (-not $javaHome) {
+    Write-Host '[错误] 未找到可用的 JDK 17/21，请检查网络后重试，或在 Android Studio -> Settings -> Gradle 中下载 JDK 21。' -ForegroundColor Red
     exit 1
 }
 $env:JAVA_HOME = $javaHome
-Write-Host ('[2/4] 已定位 JDK: ' + $javaHome)
+$env:PATH = (Join-Path $javaHome 'bin') + ';' + $env:PATH
+Write-Host ('[2/4] 已匹配兼容 JDK ' + $bestVer + ': ' + $javaHome) -ForegroundColor Green
 
 $localPropsPath = Join-Path $projectRoot 'local.properties'
 if (-not (Test-Path $localPropsPath)) {
