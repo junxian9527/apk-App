@@ -1742,8 +1742,8 @@ object InAppProxyManager {
 
             if (
                 (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) &&
-                !trimmed.contains("\n") &&
-                (trimmed.contains("sub", true) || trimmed.contains("token", true) || trimmed.contains("link", true))
+                !trimmed.contains('\\n') &&
+                (trimmed.contains("sub", true) || trimmed.contains("token", true) || trimmed.contains("link", true) || trimmed.substringAfter("://").contains("/"))
             ) {
                 try {
                     val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
